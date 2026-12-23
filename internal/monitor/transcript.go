@@ -1,0 +1,239 @@
+package monitor
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	transcript "github.com/EthanShen10086/bilibili-live-monitor-trpc-go/api/transcript/v1"
+
+	"trpc.group/trpc-go/trpc-go/client"
+	trpcTransport "trpc.group/trpc-go/trpc-go/transport"
+)
+
+const (
+	defaultTranscriptTarget         = "ip://127.0.0.1:19049"
+	defaultTranscriptTimeoutSeconds = 15
+	transcriptQueueSize             = 16
+	transcriptAuthMetadataKey       = "authorization"
+	transcriptTokenEnv              = "TRANSCRIPT_API_TOKEN"
+)
+
+// LiveTranscript starts and stops remote live transcription jobs.
+// Implementations must be safe for concurrent use. Failures are logged by the
+// dispatcher and must never affect Feishu notification delivery.
+type LiveTranscript interface {
+	StartLiveJob(context.Context, Observation) error
+	StopLiveJob(context.Context, int64) error
+}
+
+type noopTranscript struct{}
+
+func (noopTranscript) StartLiveJob(context.Context, Observation) error { return nil }
+func (noopTranscript) StopLiveJob(context.Context, int64) error        { return nil }
+
+type trpcTranscriptClient struct {
+	proxy   transcript.TranscriptServiceClientProxy
+	timeout time.Duration
+	token   string
+}
+
+func newTranscriptClient(c TranscriptConfig) LiveTranscript {
+	if !c.Enabled {
+		return noopTranscript{}
+	}
+	timeout := c.timeout()
+	return &trpcTranscriptClient{
+		proxy: transcript.NewTranscriptServiceClientProxy(
+			client.WithTarget(c.target()),
+			client.WithProtocol("trpc"),
+			client.WithNetwork("tcp"),
+			client.WithTimeout(timeout),
+			client.WithTransport(trpcTransport.DefaultClientTransport),
+		),
+		timeout: timeout,
+		token:   strings.TrimSpace(os.Getenv(transcriptTokenEnv)),
+	}
+}
+
+func (c *trpcTranscriptClient) callOptions() []client.Option {
+	if c.token == "" {
+		return nil
+	}
+	return []client.Option{client.WithMetaData(transcriptAuthMetadataKey, []byte("Bearer "+c.token))}
+}
+
+func (c *trpcTranscriptClient) StartLiveJob(ctx context.Context, o Observation) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	rsp, err := c.proxy.StartLiveJob(ctx, &transcript.StartLiveJobRequest{
+		RoomId:        o.RoomID,
+		DisplayName:   o.DisplayName,
+		Title:         o.Title,
+		LiveTime:      o.Start,
+		SourceEventId: liveSourceEventID(o.RoomID, o.Start),
+	}, c.callOptions()...)
+	if err != nil {
+		return err
+	}
+	if rsp == nil || !rsp.GetOk() {
+		msg := "empty response"
+		if rsp != nil && rsp.GetError() != "" {
+			msg = rsp.GetError()
+		}
+		return fmt.Errorf("transcript StartLiveJob rejected: %s", msg)
+	}
+	return nil
+}
+
+func (c *trpcTranscriptClient) StopLiveJob(ctx context.Context, roomID int64) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	rsp, err := c.proxy.StopLiveJob(ctx, &transcript.StopLiveJobRequest{RoomId: roomID}, c.callOptions()...)
+	if err != nil {
+		return err
+	}
+	if rsp == nil || !rsp.GetOk() {
+		msg := "empty response"
+		if rsp != nil && rsp.GetError() != "" {
+			msg = rsp.GetError()
+		}
+		return fmt.Errorf("transcript StopLiveJob rejected: %s", msg)
+	}
+	return nil
+}
+
+func liveSourceEventID(roomID int64, liveTime string) string {
+	return fmt.Sprintf("live-%d-%s", roomID, liveTime)
+}
+
+type transcriptEvent struct {
+	start bool
+	obs   Observation
+}
+
+// transcriptDispatcher serializes Start/Stop RPCs off the notification loop.
+type transcriptDispatcher struct {
+	client   LiveTranscript
+	timeout  time.Duration
+	events   chan transcriptEvent
+	cancel   context.CancelFunc
+	done     chan struct{}
+	mu       sync.Mutex
+	live     map[int64]bool
+	started  map[int64]bool
+	starting map[int64]bool
+}
+
+func startTranscriptDispatcher(parent context.Context, c Config, injected LiveTranscript) *transcriptDispatcher {
+	client := injected
+	if client == nil {
+		client = newTranscriptClient(c.Transcript)
+	}
+	if client == nil {
+		client = noopTranscript{}
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	d := &transcriptDispatcher{
+		client:   client,
+		timeout:  c.Transcript.timeout(),
+		events:   make(chan transcriptEvent, transcriptQueueSize),
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		live:     map[int64]bool{},
+		started:  map[int64]bool{},
+		starting: map[int64]bool{},
+	}
+	go d.loop(ctx)
+	return d
+}
+
+func (d *transcriptDispatcher) Observe(o Observation) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	prevLive, seen := d.live[o.RoomID]
+	d.live[o.RoomID] = o.Live
+	needStart := o.Live && (!seen || !prevLive || (!d.started[o.RoomID] && !d.starting[o.RoomID]))
+	needStop := !o.Live && seen && prevLive
+	if needStart {
+		d.started[o.RoomID] = false
+		d.starting[o.RoomID] = true
+	}
+	if needStop {
+		d.started[o.RoomID] = false
+		d.starting[o.RoomID] = false
+	}
+	d.mu.Unlock()
+	if needStart {
+		d.enqueue(transcriptEvent{start: true, obs: o})
+	}
+	if needStop {
+		d.enqueue(transcriptEvent{obs: o})
+	}
+}
+
+func (d *transcriptDispatcher) enqueue(ev transcriptEvent) {
+	select {
+	case d.events <- ev:
+	default:
+		slog.Error("transcript_queue_full", "room_id", ev.obs.RoomID, "start", ev.start)
+	}
+}
+
+func (d *transcriptDispatcher) loop(ctx context.Context) {
+	defer close(d.done)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-d.events:
+			if !ok {
+				return
+			}
+			d.handle(ctx, ev)
+		}
+	}
+}
+
+func (d *transcriptDispatcher) handle(ctx context.Context, ev transcriptEvent) {
+	callCtx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+	var err error
+	if ev.start {
+		err = d.client.StartLiveJob(callCtx, ev.obs)
+		d.mu.Lock()
+		d.starting[ev.obs.RoomID] = false
+		if err != nil {
+			d.mu.Unlock()
+			slog.Error("transcript_start_failed", "room_id", ev.obs.RoomID, "error", err.Error())
+			return
+		}
+		if d.live[ev.obs.RoomID] {
+			d.started[ev.obs.RoomID] = true
+		}
+		d.mu.Unlock()
+		return
+	}
+	err = d.client.StopLiveJob(callCtx, ev.obs.RoomID)
+	if err != nil {
+		slog.Error("transcript_stop_failed", "room_id", ev.obs.RoomID, "error", err.Error())
+	}
+}
+
+func (d *transcriptDispatcher) Close() {
+	if d == nil {
+		return
+	}
+	d.cancel()
+	select {
+	case <-d.done:
+	case <-time.After(d.timeout + time.Second):
+		slog.Error("transcript_shutdown_timeout")
+	}
+}

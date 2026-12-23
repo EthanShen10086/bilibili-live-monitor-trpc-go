@@ -17,6 +17,16 @@ server:
       network: tcp
       protocol: http
       timeout: 2000
+client:
+  timeout: 15000
+  namespace: Development
+  service:
+    - name: trpc.transcript.v1.TranscriptService
+      target: ip://127.0.0.1:19049
+      protocol: trpc
+      network: tcp
+      transport: go-net
+      timeout: 15000
 plugins:
   log:
     default:

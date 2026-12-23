@@ -44,3 +44,9 @@ platform:
   cache: memory
   queue: database
   role: both
+
+# Optional decoupled transcription. Disabled by default so existing Feishu alerts stay unchanged.
+transcript:
+  enabled: false
+  target: "ip://127.0.0.1:19049"
+  timeout_seconds: 15

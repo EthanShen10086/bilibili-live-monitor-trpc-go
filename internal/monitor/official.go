@@ -203,7 +203,7 @@ func OfficialObservation(body []byte, room int64, at time.Time) (*Observation, e
 	if stamp == nil {
 		stamp = m.Data.Start
 	}
-	return &Observation{room, live, title, NormalizeStart(stamp), at.UnixMilli()}, nil
+	return &Observation{RoomID: room, Live: live, Title: title, Start: NormalizeStart(stamp), At: at.UnixMilli()}, nil
 }
 
 func (o *Official) Start(ctx context.Context) error {

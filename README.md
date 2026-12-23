@@ -15,7 +15,7 @@ chmod 600 .env
 ./bin/monitor test-notification
 ```
 
-Go 1.26.9 或兼容更高版本。编译后只需 dist/monitor、config.yaml、.env、bin/monitor；tRPC-Go 另需 trpc_go.yaml。凭证各机器独立配置。缓存、二进制、数据库与日志不提交；go.mod/go.sum 提交。首次下载慢可临时设置 GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct，保留 checksum 校验。
+Go 1.26.12 或兼容更高版本。编译后只需 dist/monitor、config.yaml、.env、bin/monitor；tRPC-Go 另需 trpc_go.yaml。凭证各机器独立配置。缓存、二进制、数据库与日志不提交；go.mod/go.sum 提交。首次下载慢可临时设置 GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct，保留 checksum 校验。
 
 - [Mac 运行和迁移](docs/MAC.md)
 - [Linux 云端部署](docs/CLOUD.md)
@@ -45,3 +45,5 @@ Go 1.26.9 或兼容更高版本。编译后只需 dist/monitor、config.yaml、.
 Grafana 和 Alertmanager。启用平台需要显式部署，不改变原 CLI 的运行模式。
 见 [平台部署](deploy/event-platform/README.md)、[SQLite 迁移](docs/event-platform/MIGRATION.md)
 和 [OpenAPI](docs/event-platform/openapi.json)。Compose 用于单机学习与验收，不能视为生产高可用部署。
+
+可选转写微服务默认关闭，不影响现有飞书开播提醒。将 `config.yaml` 中 `transcript.enabled` 设为 `true`，按环境填写 `transcript.target`（默认 `ip://127.0.0.1:19049`，Docker 可用 `ip://transcript-monitor:19049` 或环境变量 `TRANSCRIPT_TARGET`），并在 `.env` 配置可选的 `TRANSCRIPT_API_TOKEN`。监视房间开播时以原生 tRPC 调用 `StartLiveJob`，下播时调用 `StopLiveJob`；调用失败只记日志，不阻断飞书通知。`trpc_go.yaml` 含同名 client 配置，协议为 `trpc`。

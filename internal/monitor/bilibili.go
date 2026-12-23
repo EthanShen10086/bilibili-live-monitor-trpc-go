@@ -10,11 +10,12 @@ import (
 )
 
 type Observation struct {
-	RoomID int64  `json:"roomId"`
-	Live   bool   `json:"live"`
-	Title  string `json:"title"`
-	Start  string `json:"startTime,omitempty"`
-	At     int64  `json:"detectedAt"`
+	RoomID      int64  `json:"roomId"`
+	Live        bool   `json:"live"`
+	Title       string `json:"title"`
+	Start       string `json:"startTime,omitempty"`
+	At          int64  `json:"detectedAt"`
+	DisplayName string `json:"displayName,omitempty"`
 }
 type Notice struct {
 	Observation
@@ -51,6 +52,7 @@ func ParseRoom(b []byte, requested int64, at time.Time) (Observation, error) {
 			Live   *int    `json:"live_status"`
 			Title  *string `json:"title"`
 			Start  any     `json:"live_time"`
+			Uname  string  `json:"uname"`
 		} `json:"data"`
 	}
 	if json.Unmarshal(b, &r) != nil || r.Code == nil {
@@ -66,7 +68,7 @@ func ParseRoom(b []byte, requested int64, at time.Time) (Observation, error) {
 	if d.RoomID != requested && d.Short != requested {
 		return Observation{}, &RemoteError{"Bilibili", "wrong_room", false}
 	}
-	return Observation{d.RoomID, *d.Live == 1, *d.Title, NormalizeStart(d.Start), at.UnixMilli()}, nil
+	return Observation{RoomID: d.RoomID, Live: *d.Live == 1, Title: *d.Title, Start: NormalizeStart(d.Start), At: at.UnixMilli(), DisplayName: d.Uname}, nil
 }
 
 func (h *HTTP) Probe(ctx context.Context, c Config) (Observation, error) {
