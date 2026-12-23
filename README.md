@@ -47,3 +47,39 @@ Grafana 和 Alertmanager。启用平台需要显式部署，不改变原 CLI 的
 和 [OpenAPI](docs/event-platform/openapi.json)。Compose 用于单机学习与验收，不能视为生产高可用部署。
 
 可选转写微服务默认关闭，不影响现有飞书开播提醒。将 `config.yaml` 中 `transcript.enabled` 设为 `true`，按环境填写 `transcript.target`（默认 `ip://127.0.0.1:19049`，Docker 可用 `ip://transcript-monitor:19049` 或环境变量 `TRANSCRIPT_TARGET`），并在 `.env` 配置可选的 `TRANSCRIPT_API_TOKEN`。监视房间开播时以原生 tRPC 调用 `StartLiveJob`，下播时调用 `StopLiveJob`；调用失败只记日志，不阻断飞书通知。`trpc_go.yaml` 含同名 client 配置，协议为 `trpc`。
+
+
+## 文档、PR 与变更记录
+
+- 每次功能、修复或行为变更合入 `main` 时，请同步更新 [CHANGELOG.md](CHANGELOG.md)，必要时更新本 README 或 `docs/`。
+- PR 请使用 [.github/pull_request_template.md](.github/pull_request_template.md) 的清单。
+- CI 的 **PR 文档更新门禁**：PR 修改了代码（`.go`、`.py`、`.proto`、`.sh`、`Makefile`、`go.mod`/`go.sum`）却没有更新 `CHANGELOG.md`、`README.md` 或 `docs/` 时，检查失败。
+
+## 本地检查命令
+
+```sh
+make install-hooks   # 启用 .githooks（先串接本机全局 ~/.git-hooks）
+make fmt             # gofmt -w .
+make lint            # gofmt 检查 + CGO_ENABLED=0 go vet ./...
+make test-all        # CGO_ENABLED=0 go test ./...、go test -race ./...、go vet
+make verify          # 原有完整质量检查（golangci-lint、测试、密钥扫描、公开文件清单）
+```
+
+## Git hooks 与 CI
+
+- `.githooks/pre-commit`：先执行本机全局 `~/.git-hooks/pre-commit`（它会继续调用 `.git/hooks` 中原有的质量门禁和提交信息规范），再检查暂存的 Go 文件是否已 `gofmt`、Python 文件语法、`go vet`，并拦截 `.env`、`var/`、`dist/`、明文密钥赋值、`ghp_`/`sk-` 令牌和飞书 Webhook 地址（`$VAR` 占位符放行）。
+- `.githooks/pre-push`：先执行全局 `pre-push`，再扫描待推送提交中的敏感文件和密钥，并运行 `gofmt`、`go vet`、`go test`。
+- `commit-msg`、`prepare-commit-msg`、`post-commit`、`post-checkout`、`post-merge` 透传给全局同名 hook。
+- GitHub Actions（`.github/workflows/ci.yml`）：`gofmt`、`go vet`、`go test`、`go test -race -count=1 ./...`、`linux/amd64` 与 `darwin/arm64` 交叉编译、原有 `make verify`/密钥历史扫描/冒烟测试，以及 PR 文档门禁。
+
+## 日志脱敏与 trace_id
+
+- `var/events.log` 写入前递归脱敏字符串、error、结构体、map 与切片中的 `SESSDATA`、`bili_jct`、`DedeUserID`、飞书/Lark Webhook、`Authorization`/`Bearer`、`app_secret`、`api_key`、token、secret、密码等。
+- `status.json` 的 `last_error`、`notification_error`、`queue_error` 在写入和读取时脱敏，因此 HTTP `/status` 与 CLI `status` 不会输出密钥。
+- 每次直播会话生成一个 `trace_id`，开播 `StartLiveJob` 与下播 `StopLiveJob` 通过 tRPC 元数据 `trace_id` / `x-trace-id` / `traceparent` 传给转写服务；失败日志带 `trace_id` 与 `stage`，便于跨服务定位。
+
+## 崩溃、OOM 与自动重启
+
+- 转写调用在独立分发协程中执行，单个事件 panic 只记录脱敏堆栈并继续处理后续开播/下播；状态心跳、日志拷贝协程 panic 同样被隔离。
+- 实例锁心跳协程 panic 时主动以非零码退出，避免锁失效后出现双实例重复通知。
+- 进程崩溃或被系统因内存不足（OOM）杀掉后，由监督进程拉起：macOS launchd `KeepAlive`（`ThrottleInterval` 20 秒），Linux systemd `Restart=always`；进度看门狗发现心跳或调度停滞时也会退出进程以触发重启。HTTP 处理 panic 由 tRPC recovery 过滤器兜底，返回错误而不影响进程。

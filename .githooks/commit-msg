@@ -1,0 +1,12 @@
+#!/bin/sh
+# 透传本机全局 commit-msg，避免 core.hooksPath=.githooks 后丢失全局 hook。
+hook_name=commit-msg
+global_dir=$(git config --global --get core.hooksPath 2>/dev/null)
+[ -n "$global_dir" ] || global_dir="$HOME/.git-hooks"
+case "$global_dir" in "~/"*) global_dir="$HOME/${global_dir#\~/}" ;; esac
+repo_hooks=$(cd "$(dirname "$0")" && pwd)
+global_abs=$(cd "$global_dir" 2>/dev/null && pwd)
+if [ -n "$global_abs" ] && [ "$global_abs" != "$repo_hooks" ] && [ -x "$global_abs/$hook_name" ]; then
+  exec "$global_abs/$hook_name" "$@"
+fi
+exit 0

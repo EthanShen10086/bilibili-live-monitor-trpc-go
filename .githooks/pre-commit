@@ -1,0 +1,106 @@
+#!/bin/sh
+# 仓库级 Git hook。安装：make install-hooks（设置 core.hooksPath=.githooks）。
+# 先串接本机全局 hook（~/.git-hooks，或全局 core.hooksPath 指向的目录），保留其安全检查；
+# 再执行仓库自己的检查。任何一步失败都会阻止提交/推送。
+
+hook_name=$(basename "$0")
+
+run_global_hook() {
+  global_dir=$(git config --global --get core.hooksPath 2>/dev/null)
+  [ -n "$global_dir" ] || global_dir="$HOME/.git-hooks"
+  case "$global_dir" in
+    "~/"*) global_dir="$HOME/${global_dir#\~/}" ;;
+  esac
+  repo_hooks=$(cd "$(dirname "$0")" && pwd)
+  global_abs=$(cd "$global_dir" 2>/dev/null && pwd)
+  # 防止全局目录就是本仓库的 .githooks 时递归调用自己。
+  if [ -n "$global_abs" ] && [ "$global_abs" != "$repo_hooks" ] && [ -x "$global_abs/$hook_name" ]; then
+    "$global_abs/$hook_name" "$@"
+    return $?
+  fi
+  return 0
+}
+
+# 密钥泄露防护：检查给定文件列表。$1 = index
+secret_guard() {
+  fail=0
+  shift
+  for f in "$@"; do
+    base=$(basename "$f")
+    case "$base" in
+      .env|.env.*)
+        if [ "$base" != ".env.example" ]; then
+          echo "[secret-guard] 禁止提交环境变量文件: $f" >&2
+          fail=1
+        fi
+        ;;
+    esac
+    case "$f" in
+      var/*|dist/*)
+        echo "[secret-guard] 禁止提交运行数据/构建产物: $f" >&2
+        fail=1
+        ;;
+    esac
+  done
+  added=$(git diff --cached --diff-filter=ACMR -U0 -- | grep '^+' | grep -v '^+++')
+  leaks=$(printf '%s\n' "$added" | grep -E '(FEISHU_APP_SECRET|FEISHU_TRANSCRIPT_WEBHOOK_SECRET|FEISHU_WEBHOOK_SECRET|TRANSCRIPT_API_TOKEN|LLM_API_KEY|CLOUD_ASR_API_KEY)["'"'"']?[[:space:]]*[=:][[:space:]]*["'"'"']?[^"'"'"'[:space:]#$<{]+'  | grep -viE "[=:][[:space:]]*[\"']?[^[:space:]\"']*(secret|example|fake|dummy|sample|placeholder|token-[0-9]|hook-test)" | grep -vE '[=:][[:space:]]*["'"'"']?%' | grep -vE '[=:][[:space:]]*["'"'"']?(your|example|placeholder|changeme|xxx|<|\$)')
+  if [ -n "$leaks" ]; then
+    echo "[secret-guard] 发现疑似明文密钥赋值:" >&2
+    printf '%s\n' "$leaks" | sed -E 's/([=:]).*/\1<redacted>/' >&2
+    fail=1
+  fi
+  tokens=$(printf '%s\n' "$added" | grep -oE '(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})' | grep -viE "(secret|example|fake|dummy|sample|placeholder|token-[0-9]|hook-test)")
+  if [ -n "$tokens" ]; then
+    echo "[secret-guard] 发现疑似访问令牌（ghp_/github_pat_/sk-/xox）:" >&2
+    printf '%s\n' "$tokens" | cut -c1-6 | sed 's/$/.../' >&2
+    fail=1
+  fi
+  hooks_urls=$(printf '%s\n' "$added" | grep -oE 'open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9-]{8,}' | grep -viE "(secret|example|fake|dummy|sample|placeholder|token-[0-9]|hook-test)")
+  if [ -n "$hooks_urls" ]; then
+    echo "[secret-guard] 发现飞书 Webhook 地址，请只放在 .env:" >&2
+    fail=1
+  fi
+  return $fail
+}
+
+staged_files() {
+  git diff --cached --name-only --diff-filter=ACMR
+}
+
+run_global_hook "$@" || { echo "[pre-commit] 全局 hook 未通过" >&2; exit 1; }
+
+status=0
+files=$(staged_files)
+
+go_files=$(printf '%s\n' "$files" | grep '\.go$' | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done)
+if [ -n "$go_files" ]; then
+  unformatted=$(printf '%s\n' "$go_files" | xargs gofmt -l)
+  if [ -n "$unformatted" ]; then
+    echo "[pre-commit] 以下 Go 文件未 gofmt，请执行 make fmt 后重新 git add:" >&2
+    printf '%s\n' "$unformatted" >&2
+    status=1
+  fi
+fi
+
+py_files=$(printf '%s\n' "$files" | grep '\.py$' | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done)
+if [ -n "$py_files" ]; then
+  if ! printf '%s\n' "$py_files" | xargs python3 -m py_compile; then
+    echo "[pre-commit] Python 语法检查失败" >&2
+    status=1
+  fi
+fi
+
+# shellcheck disable=SC2046
+secret_guard index $(printf '%s\n' "$files") || status=1
+
+if [ -f go.mod ]; then
+  if ! CGO_ENABLED=0 go vet ./...; then
+    echo "[pre-commit] go vet 失败" >&2
+    status=1
+  fi
+fi
+
+if [ $status -ne 0 ]; then
+  echo "[pre-commit] 检查未通过，提交已阻止（确需跳过时用 git commit --no-verify，并自行确认风险）" >&2
+fi
+exit $status

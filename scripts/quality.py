@@ -12,8 +12,43 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOLS = pathlib.Path(os.environ.get('MONITOR_QUALITY_TOOLS', ROOT / '.cache/tools'))
 VERSIONS = json.loads((ROOT / 'scripts/tool-versions.json').read_text())
 
+_SDK_FALLBACK = False
+_SDK_CACHE = None
+
+def macos_sdkroot():
+    """macOS only: if SDKROOT is unset and the default C link fails (e.g. Xcode 16.4 cannot
+    parse newer CommandLineTools MacOSX27 .tbd files), use the SDK selected by xcrun."""
+    global _SDK_FALLBACK, _SDK_CACHE
+    if _SDK_FALLBACK:
+        return _SDK_CACHE
+    _SDK_FALLBACK = True
+    if sys.platform != 'darwin' or os.environ.get('SDKROOT'):
+        return None
+    probe = subprocess.run(['cc', '-x', 'c', '-', '-o', os.devnull], input='int main(void){return 0;}\n',
+                           text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if probe.returncode == 0:
+        return None
+    try:
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True,
+                                      stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    if sdk and pathlib.Path(sdk).is_dir():
+        _SDK_CACHE = sdk
+        print(f'quality: default macOS SDK fails to link; using SDKROOT={sdk}', flush=True)
+    return _SDK_CACHE
+
+def with_sdk(env=None):
+    sdk = macos_sdkroot()
+    if not sdk:
+        return env
+    merged = dict(os.environ if env is None else env)
+    merged.setdefault('SDKROOT', sdk)
+    return merged
+
 def run(args, **kwargs):
     print('+ ' + ' '.join(map(str, args)), flush=True)
+    kwargs['env'] = with_sdk(kwargs.get('env'))
     subprocess.run(args, cwd=ROOT, check=True, **kwargs)
 
 def tool(name):

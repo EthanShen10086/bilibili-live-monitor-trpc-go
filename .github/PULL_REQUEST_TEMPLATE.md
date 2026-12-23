@@ -1,16 +1,31 @@
-## Problem and resulting behavior
+## 变更说明
 
-Describe the trigger, before/after behavior and affected callers.
+<!-- 简要说明这次改了什么、为什么改、影响哪些调用方 -->
 
-## Validation
+## 变更类型
 
-- [ ] make verify
-- [ ] Relevant behavior regression test
-- [ ] Backend integration, if storage/queue/lease changed
-- [ ] Process smoke, if lifecycle/HTTP/deployment changed
+- [ ] 新功能
+- [ ] 修复
+- [ ] 性能优化
+- [ ] 重构 / 工程化
+- [ ] 文档
 
-State the actual results and any checks that were not run. Mock acceptance does not prove real notification delivery.
+## 测试
 
-## Compatibility and operations
+- [ ] `make lint` 通过（gofmt、go vet）
+- [ ] `make test-all` 通过（`go test`、`go test -race`、`go vet`）
+- [ ] `make verify` 通过（golangci-lint、密钥扫描、公开文件清单）
+- [ ] 新增或修改的行为有对应的单元 / 集成 / 接口 / 安全测试
+- [ ] 涉及性能或资源的改动附上前后对比数据
 
-Describe configuration/API/schema changes, upgrade/rollback steps, observability changes and any resource-dependent acceptance still pending. Write “none” when applicable.
+## 文档（代码变更时必填）
+
+- [ ] 已更新 `CHANGELOG.md`
+- [ ] 已更新 `README.md` 或 `docs/`（架构、配置、部署、兜底策略有变化时）
+- [ ] 仅文档或配置注释变更，无需其他文档
+
+## 安全与兼容
+
+- [ ] 没有提交 `.env`、`var/`、`dist/` 或任何密钥、Webhook、令牌、Cookie
+- [ ] 新增日志或状态输出不会泄露密钥（经过脱敏）
+- [ ] 已说明配置 / API / 数据结构变化与回滚方式（无则写“无”）

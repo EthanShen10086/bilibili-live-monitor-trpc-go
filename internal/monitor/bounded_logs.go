@@ -82,6 +82,7 @@ func (w *logWriter) Write(p []byte) (int, error) {
 }
 
 func copyLogs(file string, r *os.File, done chan<- struct{}) {
+	defer recoverAndLog("managed_log_copy")
 	defer resource.Close(r)
 	defer close(done)
 	_, err := io.CopyBuffer(&logWriter{file: file}, r, make([]byte, 32*1024))

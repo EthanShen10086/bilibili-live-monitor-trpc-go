@@ -28,7 +28,9 @@ func (w *StatusWriter) Report(s *Status, now time.Time, force bool) error {
 		return nil
 	}
 	s.Updated = now.UnixMilli()
-	if e = AtomicJSON(w.File, s); e != nil {
+	persisted := *s
+	redactStatus(&persisted)
+	if e = AtomicJSON(w.File, &persisted); e != nil {
 		return e
 	}
 	w.lastFingerprint = string(b)

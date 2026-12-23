@@ -60,11 +60,23 @@ func newTranscriptClient(c TranscriptConfig) LiveTranscript {
 	}
 }
 
-func (c *trpcTranscriptClient) callOptions() []client.Option {
-	if c.token == "" {
-		return nil
+// callOptions attaches the optional bearer token and, when present, the
+// trace id of the live session so the transcript service can correlate
+// StartLiveJob/StopLiveJob with its own job logs.
+func (c *trpcTranscriptClient) callOptions(ctx context.Context) []client.Option {
+	var opts []client.Option
+	if c.token != "" {
+		opts = append(opts, client.WithMetaData(transcriptAuthMetadataKey, []byte("Bearer "+c.token)))
 	}
-	return []client.Option{client.WithMetaData(transcriptAuthMetadataKey, []byte("Bearer "+c.token))}
+	if id := TraceIDFromContext(ctx); id != "" {
+		for _, key := range TraceMetadataKeys {
+			opts = append(opts, client.WithMetaData(key, []byte(id)))
+		}
+		if tp := Traceparent(id); tp != "" {
+			opts = append(opts, client.WithMetaData("traceparent", []byte(tp)))
+		}
+	}
+	return opts
 }
 
 func (c *trpcTranscriptClient) StartLiveJob(ctx context.Context, o Observation) error {
@@ -76,7 +88,7 @@ func (c *trpcTranscriptClient) StartLiveJob(ctx context.Context, o Observation) 
 		Title:         o.Title,
 		LiveTime:      o.Start,
 		SourceEventId: liveSourceEventID(o.RoomID, o.Start),
-	}, c.callOptions()...)
+	}, c.callOptions(ctx)...)
 	if err != nil {
 		return err
 	}
@@ -93,7 +105,7 @@ func (c *trpcTranscriptClient) StartLiveJob(ctx context.Context, o Observation) 
 func (c *trpcTranscriptClient) StopLiveJob(ctx context.Context, roomID int64) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	rsp, err := c.proxy.StopLiveJob(ctx, &transcript.StopLiveJobRequest{RoomId: roomID}, c.callOptions()...)
+	rsp, err := c.proxy.StopLiveJob(ctx, &transcript.StopLiveJobRequest{RoomId: roomID}, c.callOptions(ctx)...)
 	if err != nil {
 		return err
 	}
@@ -112,8 +124,9 @@ func liveSourceEventID(roomID int64, liveTime string) string {
 }
 
 type transcriptEvent struct {
-	start bool
-	obs   Observation
+	start   bool
+	obs     Observation
+	traceID string
 }
 
 // transcriptDispatcher serializes Start/Stop RPCs off the notification loop.
@@ -127,6 +140,9 @@ type transcriptDispatcher struct {
 	live     map[int64]bool
 	started  map[int64]bool
 	starting map[int64]bool
+	// traces keeps one trace id per live session so StartLiveJob and the
+	// matching StopLiveJob share it across the transcript service boundary.
+	traces map[int64]string
 }
 
 func startTranscriptDispatcher(parent context.Context, c Config, injected LiveTranscript) *transcriptDispatcher {
@@ -147,6 +163,7 @@ func startTranscriptDispatcher(parent context.Context, c Config, injected LiveTr
 		live:     map[int64]bool{},
 		started:  map[int64]bool{},
 		starting: map[int64]bool{},
+		traces:   map[int64]string{},
 	}
 	go d.loop(ctx)
 	return d
@@ -169,12 +186,19 @@ func (d *transcriptDispatcher) Observe(o Observation) {
 		d.started[o.RoomID] = false
 		d.starting[o.RoomID] = false
 	}
+	traceID := d.traces[o.RoomID]
+	if needStart || traceID == "" {
+		if needStart || needStop {
+			traceID = NewTraceID()
+			d.traces[o.RoomID] = traceID
+		}
+	}
 	d.mu.Unlock()
 	if needStart {
-		d.enqueue(transcriptEvent{start: true, obs: o})
+		d.enqueue(transcriptEvent{start: true, obs: o, traceID: traceID})
 	}
 	if needStop {
-		d.enqueue(transcriptEvent{obs: o})
+		d.enqueue(transcriptEvent{obs: o, traceID: traceID})
 	}
 }
 
@@ -188,6 +212,7 @@ func (d *transcriptDispatcher) enqueue(ev transcriptEvent) {
 
 func (d *transcriptDispatcher) loop(ctx context.Context) {
 	defer close(d.done)
+	defer recoverAndLog("transcript_dispatcher")
 	for {
 		select {
 		case <-ctx.Done():
@@ -196,14 +221,26 @@ func (d *transcriptDispatcher) loop(ctx context.Context) {
 			if !ok {
 				return
 			}
-			d.handle(ctx, ev)
+			d.safeHandle(ctx, ev)
 		}
 	}
+}
+
+// safeHandle isolates panics to a single Start/Stop event so the dispatcher
+// keeps serving later live sessions instead of dying silently.
+func (d *transcriptDispatcher) safeHandle(ctx context.Context, ev transcriptEvent) {
+	defer recoverAndLog("transcript_dispatch")
+	d.handle(ctx, ev)
 }
 
 func (d *transcriptDispatcher) handle(ctx context.Context, ev transcriptEvent) {
 	callCtx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
+	traceID := ev.traceID
+	if traceID == "" {
+		traceID = NewTraceID()
+	}
+	callCtx = WithTraceID(callCtx, traceID)
 	var err error
 	if ev.start {
 		err = d.client.StartLiveJob(callCtx, ev.obs)
@@ -211,9 +248,10 @@ func (d *transcriptDispatcher) handle(ctx context.Context, ev transcriptEvent) {
 		d.starting[ev.obs.RoomID] = false
 		if err != nil {
 			d.mu.Unlock()
-			slog.Error("transcript_start_failed", "room_id", ev.obs.RoomID, "error", err.Error())
+			slog.Error("transcript_start_failed", "room_id", ev.obs.RoomID, "trace_id", traceID, "stage", "start_live_job", "error", RedactSecrets(err.Error()))
 			return
 		}
+		slog.Info("transcript_start_sent", "room_id", ev.obs.RoomID, "trace_id", traceID)
 		if d.live[ev.obs.RoomID] {
 			d.started[ev.obs.RoomID] = true
 		}
@@ -222,8 +260,10 @@ func (d *transcriptDispatcher) handle(ctx context.Context, ev transcriptEvent) {
 	}
 	err = d.client.StopLiveJob(callCtx, ev.obs.RoomID)
 	if err != nil {
-		slog.Error("transcript_stop_failed", "room_id", ev.obs.RoomID, "error", err.Error())
+		slog.Error("transcript_stop_failed", "room_id", ev.obs.RoomID, "trace_id", traceID, "stage", "stop_live_job", "error", RedactSecrets(err.Error()))
+		return
 	}
+	slog.Info("transcript_stop_sent", "room_id", ev.obs.RoomID, "trace_id", traceID)
 }
 
 func (d *transcriptDispatcher) Close() {

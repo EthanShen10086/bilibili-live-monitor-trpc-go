@@ -59,6 +59,7 @@ func ReadStatus(root string) (Status, error) {
 		return s, e
 	}
 	e = json.Unmarshal(b, &s)
+	redactStatus(&s)
 	return s, e
 }
 

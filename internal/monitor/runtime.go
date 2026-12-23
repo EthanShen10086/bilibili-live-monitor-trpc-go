@@ -41,6 +41,7 @@ func Atomic(file string, b []byte) error {
 }
 
 func Event(root, name string, data any) {
+	data = sanitizeDetails(data)
 	slog.Info(name, "details", data)
 	file := filepath.Join(root, "var/events.log")
 	b, err := json.Marshal(map[string]any{"time": time.Now().UTC().Format(time.RFC3339Nano), "event": name, "details": data})
@@ -88,6 +89,15 @@ func Lock(root, name string) (func(), error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer func() {
+			// Losing the lock heartbeat would let another instance steal the
+			// lock while this one keeps sending; exit so launchd restarts us.
+			if p := recover(); p != nil {
+				recoverValue := p
+				func() { defer recoverAndLog("instance_lock_heartbeat"); panic(recoverValue) }()
+				os.Exit(1)
+			}
+		}()
 		tick := time.NewTicker(2 * time.Second)
 		defer tick.Stop()
 		for {

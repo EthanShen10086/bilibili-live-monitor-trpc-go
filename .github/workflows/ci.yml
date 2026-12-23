@@ -13,8 +13,46 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未 gofmt："
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: CGO_ENABLED=0 go vet ./...
       - run: make tools
       - run: make verify
       - run: python3 scripts/quality.py secrets-history
+      - name: go test
+        run: CGO_ENABLED=0 go test -count=1 ./...
+      - name: go test -race
+        run: go test -race -count=1 ./...
       - run: CGO_ENABLED=0 go build -o dist/monitor ./cmd/monitor
+      - name: cross compile
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/monitor-linux-amd64 ./cmd/monitor
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/monitor-darwin-arm64 ./cmd/monitor
       - run: python3 scripts/smoke.py
+
+  docs:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 代码变更时必须更新文档
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          changed=$(git diff --name-only "$base" HEAD)
+          echo "$changed"
+          code=$(echo "$changed" | grep -E '\.(go|py|proto|sh)$|(^|/)Makefile$|go\.(mod|sum)$' || true)
+          docs=$(echo "$changed" | grep -E '(^|/)(CHANGELOG|README)\.md$|^docs/' || true)
+          if [ -n "$code" ] && [ -z "$docs" ]; then
+            echo "本次 PR 修改了代码，但没有更新 CHANGELOG.md、README.md 或 docs/。请补充变更记录。"
+            exit 1
+          fi
+          echo "文档检查通过"

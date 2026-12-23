@@ -18,6 +18,7 @@ func newStatusReporter(file string) *statusReporter {
 	r := &statusReporter{writer: StatusWriter{File: file}, stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(r.done)
+		defer recoverAndLog("status_reporter")
 		tick := time.NewTicker(WorkerHeartbeat)
 		defer tick.Stop()
 		for {
