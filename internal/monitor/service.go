@@ -86,6 +86,9 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 	if deps.Observer == nil {
 		deps.Observer = noopObserver{}
 	}
+	if deps.Transcript == nil {
+		deps.Transcript = newTranscriptClient(c.Transcript)
+	}
 	deps.Notifier = observedNotifier{deps.Notifier, deps.Observer}
 	lifeCtx, cancelLife := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelLife()
@@ -238,6 +241,8 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 	if err := report(); err != nil {
 		return err
 	}
+	transcripts := startTranscriptDispatcher(lifeCtx, c, deps.Transcript)
+	defer transcripts.Close()
 	var next time.Time
 	var currentRoomID int64
 	currentInterval := c.PollingSeconds()
@@ -353,6 +358,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 							if err != nil {
 								return err
 							}
+							transcripts.Observe(o)
 							catchup = false
 							s.LastObservation = o.At
 							queue.Dirty = queue.Dirty || added
@@ -393,6 +399,9 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 					}
 					if err == nil && c.InWindow(nowTime()) {
 						_, err = db.Observe(o, true, c.Notification.TTL)
+						if err == nil {
+							transcripts.Observe(o)
+						}
 						s.LastObservation = o.At
 						queue.Dirty = true
 					}
@@ -430,6 +439,9 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 						case o := <-official.Events:
 							if c.InWindow(nowTime()) {
 								_, err = db.Observe(o, false, c.Notification.TTL)
+								if err == nil {
+									transcripts.Observe(o)
+								}
 								s.LastObservation = o.At
 								queue.Dirty = true
 							}
@@ -563,6 +575,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 					timer.Stop()
 					return e
 				}
+				transcripts.Observe(o)
 				s.LastObservation = o.At
 				queue.Dirty = true
 			}

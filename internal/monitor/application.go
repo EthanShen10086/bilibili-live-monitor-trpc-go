@@ -42,6 +42,7 @@ type Dependencies struct {
 	OpenQueue      func(Config, Repository) (TaskQueue, error)
 	OpenCache      func(Config) (Cache, error)
 	Observer       Observer
+	Transcript     LiveTranscript
 }
 
 type Observer interface {

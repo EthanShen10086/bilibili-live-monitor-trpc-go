@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package trpc.transcript.v1;
+
+// Local copy for this monitor module. Wire field numbers and RPC paths match
+// the decoupled transcript service contract. Job is intentionally empty so
+// unknown job payload fields from the remote service remain ignorable.
+option go_package = "github.com/EthanShen10086/bilibili-live-monitor-trpc-go/api/transcript/v1;transcript";
+
+service TranscriptService {
+  rpc StartLiveJob(StartLiveJobRequest) returns (JobResponse);
+  rpc StopLiveJob(StopLiveJobRequest) returns (JobResponse);
+  rpc SubmitVideoJob(SubmitVideoJobRequest) returns (JobResponse);
+  rpc SubmitFileJob(SubmitFileJobRequest) returns (JobResponse);
+  rpc GetJob(GetJobRequest) returns (JobResponse);
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
+}
+
+message StartLiveJobRequest {
+  int64 room_id = 1;
+  string display_name = 2;
+  string title = 3;
+  string live_time = 4;
+  string source_event_id = 5;
+}
+
+message StopLiveJobRequest {
+  int64 room_id = 1;
+}
+
+message JobResponse {
+  bool ok = 1;
+  bool created = 2;
+  string error = 3;
+  Job job = 4;
+}
+
+// Opaque job payload. Unknown fields from the remote service are ignored.
+message Job {}
+
+message SubmitVideoJobRequest {}
+
+message SubmitFileJobRequest {}
+
+message GetJobRequest {}
+
+message ListJobsRequest {}
+
+message ListJobsResponse {
+  repeated Job jobs = 1;
+}

@@ -73,6 +73,14 @@ type Config struct {
 			Dir  string `yaml:"install_dir"`
 		} `yaml:"cloud"`
 	} `yaml:"deployment"`
+	Transcript TranscriptConfig `yaml:"transcript"`
+}
+
+// TranscriptConfig is optional. The zero value keeps transcription disabled.
+type TranscriptConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	Target         string `yaml:"target"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
 func Load(root string) (Config, error) {
@@ -93,6 +101,7 @@ func Load(root string) (Config, error) {
 	if e = LoadEnv(root); e != nil {
 		return c, e
 	}
+	c.applyTranscriptDefaults()
 	return c, c.Validate()
 }
 
@@ -210,6 +219,9 @@ func (c Config) Validate() error {
 	if c.Notification.Mode == "feishu_private" && c.Notification.Private.IDType != "open_id" && c.Notification.Private.IDType != "user_id" && c.Notification.Private.IDType != "union_id" {
 		return fmt.Errorf("invalid receive_id_type")
 	}
+	if err := c.Transcript.validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -310,4 +322,45 @@ func (c Config) HistoryRetentionDays() int {
 		return *c.Maintenance.RetentionDays
 	}
 	return 90
+}
+
+func (c *Config) applyTranscriptDefaults() {
+	if c.Transcript.Target == "" {
+		c.Transcript.Target = defaultTranscriptTarget
+	}
+	if c.Transcript.TimeoutSeconds == 0 {
+		c.Transcript.TimeoutSeconds = defaultTranscriptTimeoutSeconds
+	}
+}
+
+func (c TranscriptConfig) validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	timeout := c.TimeoutSeconds
+	if timeout == 0 {
+		timeout = defaultTranscriptTimeoutSeconds
+	}
+	if timeout < 1 || timeout > 120 {
+		return fmt.Errorf("transcript.timeout_seconds must be 1..120")
+	}
+	return nil
+}
+
+func (c TranscriptConfig) timeout() time.Duration {
+	seconds := c.TimeoutSeconds
+	if seconds <= 0 {
+		seconds = defaultTranscriptTimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func (c TranscriptConfig) target() string {
+	if v := strings.TrimSpace(os.Getenv("TRANSCRIPT_TARGET")); v != "" {
+		return v
+	}
+	if strings.TrimSpace(c.Target) != "" {
+		return c.Target
+	}
+	return defaultTranscriptTarget
 }

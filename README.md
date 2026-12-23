@@ -45,3 +45,5 @@ Go 1.26.9 或兼容更高版本。编译后只需 dist/monitor、config.yaml、.
 Grafana 和 Alertmanager。启用平台需要显式部署，不改变原 CLI 的运行模式。
 见 [平台部署](deploy/event-platform/README.md)、[SQLite 迁移](docs/event-platform/MIGRATION.md)
 和 [OpenAPI](docs/event-platform/openapi.json)。Compose 用于单机学习与验收，不能视为生产高可用部署。
+
+可选转写微服务默认关闭，不影响现有飞书开播提醒。将 `config.yaml` 中 `transcript.enabled` 设为 `true`，按环境填写 `transcript.target`（默认 `ip://127.0.0.1:19049`，Docker 可用 `ip://transcript-monitor:19049` 或环境变量 `TRANSCRIPT_TARGET`），并在 `.env` 配置可选的 `TRANSCRIPT_API_TOKEN`。监视房间开播时以原生 tRPC 调用 `StartLiveJob`，下播时调用 `StopLiveJob`；调用失败只记日志，不阻断飞书通知。`trpc_go.yaml` 含同名 client 配置，协议为 `trpc`。
