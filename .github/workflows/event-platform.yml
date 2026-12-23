@@ -2,6 +2,9 @@ name: event-platform
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: event-platform-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
 jobs:
   contracts:
     runs-on: ubuntu-latest
