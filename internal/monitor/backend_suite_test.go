@@ -1,9 +1,11 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +46,30 @@ func TestRedactSecretsCoversCredentialShapes(t *testing.T) {
 	for _, keep := range []string{"Bilibili: 429", "HTTP: network_or_timeout", "token: $TRANSCRIPT_API_TOKEN"} {
 		if got := RedactSecrets(keep); got != keep {
 			t.Errorf("harmless text changed: %q -> %q", keep, got)
+		}
+	}
+}
+
+func TestJSONLoggerRedactsFatalErrorText(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewLogger(&buf)
+	secret := "https://open.feishu.cn/open-apis/bot/v2/" + "hook/fatal-hook-secret"
+	logger.Error("command_failed", "error", SafeLogReason(errors.New("dial "+secret+" Authorization: Bearer fatalbearer99")))
+	got := buf.String()
+	if !strings.Contains(got, `"msg":"command_failed"`) {
+		t.Fatalf("expected structured JSON log, got %s", got)
+	}
+	for _, leak := range []string{"fatal-hook-secret", "fatalbearer99"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("fatal log leaked %q: %s", leak, got)
+		}
+	}
+	buf.Reset()
+	logger.With("token", "withattr-secret").Error("startup", slog.String("webhook", secret))
+	got = buf.String()
+	for _, leak := range []string{"withattr-secret", "fatal-hook-secret"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("handler leaked %q: %s", leak, got)
 		}
 	}
 }

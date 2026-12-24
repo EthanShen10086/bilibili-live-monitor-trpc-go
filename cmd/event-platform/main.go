@@ -10,11 +10,12 @@ import (
 	"syscall"
 
 	"github.com/EthanShen10086/bilibili-live-monitor-trpc-go/internal/eventplatform"
+	"github.com/EthanShen10086/bilibili-live-monitor-trpc-go/internal/monitor"
 	"github.com/EthanShen10086/bilibili-live-monitor-trpc-go/internal/resource"
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	slog.SetDefault(monitor.NewLogger(os.Stderr))
 	role := flag.String("role", "api", "migrate|api|detector|relay|router|sender|analytics")
 	config := flag.String("trpc-config", "deploy/event-platform/trpc_go.yaml", "tRPC configuration")
 	legacyRoot := flag.String("legacy-root", "", "Legacy configuration directory")
