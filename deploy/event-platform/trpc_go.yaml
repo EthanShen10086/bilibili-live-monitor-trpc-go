@@ -4,6 +4,8 @@ server:
   app: live
   server: platform
   max_close_wait_time: 45000
+  filter:
+    - platform_recovery
   admin:
     ip: 127.0.0.1
     port: 8801

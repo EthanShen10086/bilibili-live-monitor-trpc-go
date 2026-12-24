@@ -108,7 +108,9 @@ make verify          # 原有完整质量检查（golangci-lint、测试、密�
 ## 日志脱敏与 trace_id
 
 - `var/events.log` 写入前递归脱敏字符串、error、结构体、map 与切片中的 `SESSDATA`、`bili_jct`、`DedeUserID`、飞书/Lark Webhook、`Authorization`/`Bearer`、`app_secret`、`api_key`、token、secret、密码等。
+- `cmd/monitor` 与 `cmd/event-platform` 默认输出结构化 JSON 日志；启动失败与 `command_failed` 的 error 字段先经 `RedactSecrets` 再写出。
 - `status.json` 的 `last_error`、`notification_error`、`queue_error` 在写入和读取时脱敏，因此 HTTP `/status` 与 CLI `status` 不会输出密钥。
+- 状态/管理端口继续只监听回环。可选环境变量 `MONITOR_STATUS_TOKEN` 为 `/status` 与 `/metrics` 启用常量时间 Bearer 校验；未设置时保持本机无令牌访问。探针路径 `/livez`、`/readyz`、`/healthz` 不要求该令牌。
 - 每次直播会话生成一个 `trace_id`，开播 `StartLiveJob` 与下播 `StopLiveJob` 通过 tRPC 元数据 `trace_id` / `x-trace-id` / `traceparent` 传给转写服务；失败日志带 `trace_id` 与 `stage`，便于跨服务定位。
 
 ## 崩溃、OOM 与自动重启

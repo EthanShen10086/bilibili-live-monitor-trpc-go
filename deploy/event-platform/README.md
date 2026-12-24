@@ -33,7 +33,7 @@ query caching is not implemented; Kafka already carries the event stream indepen
    Keycloak realm import only initializes an empty realm; later identity changes are
    managed through its private administration tooling, never a public admin route.
 5. `GATEWAY=nginx ./manage.sh up` stops APISIX and replaces only the entry process.
-   Both listen on host port 443; enabling both profiles directly causes a port conflict.
+   Both publish `127.0.0.1:443` only; enabling both profiles directly causes a port conflict. Loopback publish keeps contract tests on `api.localhost` working and avoids GitHub-hosted runners whose `outbound-proxy` already holds `127.0.0.2:443`.
 
 Both entries share `gateway/policy.json`: Bearer auth, 64KiB bodies, IP limits,
 12-second upstream budgets, no upstream retries, no credential-response cache and
