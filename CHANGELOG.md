@@ -10,6 +10,7 @@
 - `cmd/monitor` 启动/失败日志改为经脱敏的结构化 JSON；`command_failed` 不再输出原始 error 文本。事件平台入口共用同一 JSON 脱敏 logger。
 - 状态服务继续强制回环监听。配置 `MONITOR_STATUS_TOKEN` 后，`/status` 与 `/metrics` 使用常量时间 Bearer 校验；`/livez`、`/readyz`、`/healthz` 保持开放以便探针。未配置令牌时本地默认行为不变。
 - 事件平台 `trpc_go.yaml` 增加 `platform_recovery` 过滤器，HTTP panic 返回框架错误而不泄露内部细节。
+- 事件平台 APISIX/Nginx 改为只发布 `127.0.0.1:443`。部分 GitHub runner 的 `outbound-proxy` 占用 `127.0.0.2:443` 时，通配绑定 `0.0.0.0:443` 会失败；契约测试仍通过本机 `api.localhost` 访问入口。
 
 ## [0.3.0] - 2026-12-23
 
