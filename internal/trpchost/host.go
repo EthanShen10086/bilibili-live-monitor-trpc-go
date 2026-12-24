@@ -160,7 +160,7 @@ func Run(ctx context.Context, o monitor.Options) error {
 	h.SetObserver(telemetry)
 	defer h.Client.CloseIdleConnections()
 	go func() {
-		workerDone <- monitor.RunWithDependencies(workerCtx, o.Root, c, h, monitor.Dependencies{Observer: telemetry})
+		workerDone <- monitor.RunSupervised(workerCtx, o.Root, c, h, monitor.Dependencies{Observer: telemetry})
 	}()
 	go func() { serverDone <- server.Serve() }()
 	var runErr error

@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 多房间监控与飞书卡片
+- 新增多房间监控：`subscription.rooms`（支持房间号或 `{room_id, alias|label}`）、`subscription.room_ids` 与环境变量 `BILIBILI_ROOM_IDS`；原 `subscription.room_id` 仍为主房间，单房间配置与状态完全兼容。额外房间在 `var/rooms/room-<id>/` 独立保存状态、锁与日志（PostgreSQL 使用独立 scope），失败时退避重启且不影响其他房间；多房间要求 `detector.mode: polling`。
+- 开播通知默认改为飞书交互卡片（绿色标题、主播、房间、分区、标题、时间与「前往直播间」按钮），群机器人与应用私聊均支持；`notification.format: text` 可恢复旧版纯文本。
+- 新增下播通知（灰色卡片，含直播时长），默认开启，可用 `notification.notify_live_end: false` 关闭。
+- 主播名优先使用别名，否则按 uid 查询并缓存 B 站昵称，查询失败不影响检测。
+- `check-config` 与启动日志输出不含密钥的配置摘要；`probe`、`test-notification` 覆盖全部房间。
+- 范围说明：`backup`、`retry-failed` 与主 `/status` 目前仍只针对主房间，以保持本次改动聚焦。
+- 测试：新增单房间兼容、多房间解析与校验、摘要脱敏、卡片负载、卡片/文本切换、下播去重、多房间状态隔离与失败重启测试。
+
 ## [0.3.0] - 2026-12-23
 
 ### 安全与日志脱敏

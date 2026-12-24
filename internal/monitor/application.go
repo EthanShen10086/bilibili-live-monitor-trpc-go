@@ -43,6 +43,8 @@ type Dependencies struct {
 	OpenCache      func(Config) (Cache, error)
 	Observer       Observer
 	Transcript     LiveTranscript
+	// roomAliases carries per-room labels to the notifier in multi-room mode.
+	roomAliases *roomAliases
 }
 
 type Observer interface {
@@ -78,6 +80,12 @@ func (n observedNotifier) Send(ctx context.Context, text, key string) (err error
 	return n.Notifier.Send(ctx, text, key)
 }
 
+func (n observedNotifier) SendNotice(ctx context.Context, v NoticeView, text, key string) (err error) {
+	ctx, end := n.observer.Begin(ctx, "notification")
+	defer func() { end(err) }()
+	return deliverNotice(ctx, n.Notifier, v, text, key)
+}
+
 func defaultDependencies(c Config, h *HTTP) Dependencies {
 	return Dependencies{Detector: h, Notifier: &Feishu{Config: c, HTTP: h}, Clock: realClock{}, OpenRepository: OpenRepository, OpenCache: OpenCache, OpenQueue: func(c Config, db Repository) (TaskQueue, error) {
 		pg, ok := db.(*PostgresStore)
@@ -90,7 +98,32 @@ func defaultDependencies(c Config, h *HTTP) Dependencies {
 
 func Run(ctx context.Context, root string, c Config, h *HTTP) error {
 	defer h.Client.CloseIdleConnections()
-	return RunWithDependencies(ctx, root, c, h, defaultDependencies(c, h))
+	return RunSupervised(ctx, root, c, h, defaultDependencies(c, h))
+}
+
+// NoticeNotifier is optionally implemented by notifiers that can render rich
+// interactive cards. Others receive the plain-text rendering through Send.
+type NoticeNotifier interface {
+	SendNotice(context.Context, NoticeView, string, string) error
+}
+
+// deliverNotice sends a notice to the notifier, preferring rich cards when supported.
+func deliverNotice(ctx context.Context, notify Notifier, v NoticeView, text, key string) error {
+	if rich, ok := notify.(NoticeNotifier); ok {
+		return rich.SendNotice(ctx, v, text, key)
+	}
+	return notify.Send(ctx, text, key)
+}
+
+// endAwareRepository enables live-end notices for observations stored by a worker.
+type endAwareRepository struct {
+	Repository
+	enabled bool
+}
+
+func (r endAwareRepository) Observe(o Observation, catchup bool, ttl int) (bool, error) {
+	o.NotifyEnd = r.enabled
+	return r.Repository.Observe(o, catchup, ttl)
 }
 
 type deliveryResult struct {
