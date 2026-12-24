@@ -99,7 +99,7 @@ func CLI(ctx context.Context, o Options) error {
 		cmd = o.Args[0]
 	}
 	if cmd == "help" {
-		fmt.Println("monitor check-config [--probe] [--official-auth]\nmonitor platform-import-sqlite SOURCE_ROOT (stopped source, empty target)\nmonitor platform-check (connect selected backends; no messages)\nmonitor healthcheck live|ready|business\nmonitor platform-migrate\nmonitor backup /absolute/new-file.sqlite\nmonitor restore /absolute/backup.sqlite (empty stopped target)\nmonitor probe\nmonitor run\nmonitor status\nmonitor test-notification\nmonitor retry-failed\nmonitor confirm-start\nmonitor service install|start|stop|health|doctor|verify-recovery --side local|cloud\nmonitor switch local|cloud\nmonitor set-active local|cloud (initial setup only)")
+		fmt.Println("monitor check-config [--probe] [--official-auth]\nmonitor platform-import-sqlite SOURCE_ROOT (stopped source, empty target)\nmonitor platform-check (connect selected backends; no messages)\nmonitor healthcheck live|ready|business\nmonitor platform-migrate\nmonitor backup /absolute/new-file.sqlite\nmonitor restore /absolute/backup.sqlite (empty stopped target)\nmonitor probe\nmonitor run\nmonitor status\nmonitor override set (--duration 4h | --until RFC3339) [--reason TEXT] | override status | override clear\nmonitor test-notification\nmonitor retry-failed\nmonitor confirm-start\nmonitor service install|start|stop|health|doctor|verify-recovery --side local|cloud\nmonitor switch local|cloud\nmonitor set-active local|cloud (initial setup only)")
 		return nil
 	}
 	c, e := Load(o.Root)
@@ -271,6 +271,8 @@ func CLI(ctx context.Context, o Options) error {
 			return e
 		}
 		return Confirm(o.Root)
+	case "override":
+		return overrideCLI(o.Root, o.Args)
 	case "status":
 		s, e := ReadStatus(o.Root)
 		var state any

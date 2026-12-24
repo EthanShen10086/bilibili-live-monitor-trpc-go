@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### 临时放行监控时间窗
+- 新增 `monitor override set (--duration 4h | --until RFC3339) [--reason TEXT]`、`monitor override status`、`monitor override clear`，把临时放行写入 `var/temporary-override.json`，到期自动失效，不需要修改 `schedule.weekdays`。
+- 监控循环每轮重新读取临时放行文件，设置或清除后无需重启；在正常时间窗外且临时放行有效时照常轮询、发送开播提醒并触发可选的直播转写。
+- `/status` 与 `monitor status` 新增 `temporary_override_*`、`normal_schedule_in_window`、`effective_in_window` 字段。
+- 新增 `internal/monitor/override_test.go` 覆盖设置、到期、清除与时间窗判断。
+
 ## [0.3.0] - 2026-12-23
 
 ### 安全与日志脱敏
