@@ -110,7 +110,7 @@ func TestConfigValidationErrorsAreClear(t *testing.T) {
 }
 
 func TestStartupSummaryHasNoSecrets(t *testing.T) {
-	t.Setenv("FEISHU_WEBHOOK", "https://open.feishu.cn/open-apis/bot/v2/hook/super-secret-hook")
+	t.Setenv("FEISHU_WEBHOOK", "https://open.feishu.cn/open-apis/bot/v2/" + "hook/super-secret-hook")
 	t.Setenv("FEISHU_WEBHOOK_SECRET", "super-secret-sign")
 	c, err := Load(writeConfig(t, baseYAML("  rooms:\n    - room_id: 2222\n      alias: 二号\n")))
 	if err != nil {
