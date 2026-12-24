@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### 按房间开关直播转写
+- `subscription.rooms` 条目新增可选字段 `transcript_enabled`（`*bool`）：未设置时继承全局 `transcript.enabled`，设置后仅对该房间生效。
+- `transcript_enabled: false` 的房间保留开播 / 下播飞书通知，但使用空转写客户端，不再触发转写服务的 `StartLiveJob` / `StopLiveJob`。
+- 旧版 `subscription.room_id` 与 `rooms` 重复列出同一房间时，后出现的条目可补充 `transcript_enabled`。
+- `check-config` 配置摘要为每个房间输出生效的 `transcript_enabled`。
+- 新增 `internal/monitor/room_transcript_test.go` 覆盖继承、关闭、开启与重复房间合并。
+
 ### 临时放行监控时间窗
 - 新增 `monitor override set (--duration 4h | --until RFC3339) [--reason TEXT]`、`monitor override status`、`monitor override clear`，把临时放行写入 `var/temporary-override.json`，到期自动失效，不需要修改 `schedule.weekdays`。
 - 监控循环每轮重新读取临时放行文件，设置或清除后无需重启；在正常时间窗外且临时放行有效时照常轮询、发送开播提醒并触发可选的直播转写。
