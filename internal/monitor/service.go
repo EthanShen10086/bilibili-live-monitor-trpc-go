@@ -14,43 +14,46 @@ import (
 )
 
 type Status struct {
-	OldestPending         int64  `json:"oldest_pending_at,omitempty"`
-	Progress              int64  `json:"last_progress_at,omitempty"`
-	Sending               bool   `json:"sending"`
-	NotificationState     string `json:"notification_state,omitempty"`
-	NotificationError     string `json:"notification_error,omitempty"`
-	NotificationFailures  int    `json:"notification_failures"`
-	NotificationAttempts  int    `json:"notification_attempts"`
-	Storage               string `json:"storage"`
-	WorkerRole            string `json:"worker_role"`
-	QueueMode             string `json:"queue_mode"`
-	Leadership            bool   `json:"leadership"`
-	QueueError            string `json:"queue_error,omitempty"`
-	ResourceSafetyVersion int    `json:"resource_safety_version"`
-	RetentionDays         int    `json:"history_retention_days"`
-	AdaptiveVersion       int    `json:"adaptive_polling_version"`
-	EffectiveInterval     int    `json:"effective_polling_interval_seconds"`
-	NotifiedLiveInterval  int    `json:"notified_live_interval_seconds"`
-	PollingPhase          string `json:"polling_phase"`
-	OptimizationVersion   int    `json:"runtime_optimization_version"`
-	HeartbeatSeconds      int    `json:"heartbeat_interval_seconds"`
-	QueueRefreshes        int    `json:"queue_refreshes"`
-	PollingInterval       int    `json:"polling_interval_seconds"`
-	NextPoll              int64  `json:"next_poll_at,omitempty"`
-	PID                   int    `json:"pid"`
-	Host                  string `json:"host"`
-	Instance              string `json:"instance"`
-	Running               bool   `json:"running"`
-	Updated               int64  `json:"updated_at"`
-	Started               int64  `json:"started_at"`
-	Mode                  string `json:"mode"`
-	Notification          string `json:"notification"`
-	State                 string `json:"detector_state"`
-	InWindow              bool   `json:"in_window"`
-	LastObservation       int64  `json:"last_observation_at,omitempty"`
-	LastSent              int64  `json:"last_sent_at,omitempty"`
-	LastError             string `json:"last_error,omitempty"`
-	Pending               any    `json:"pending"`
+	OldestPending           int64  `json:"oldest_pending_at,omitempty"`
+	Progress                int64  `json:"last_progress_at,omitempty"`
+	Sending                 bool   `json:"sending"`
+	NotificationState       string `json:"notification_state,omitempty"`
+	NotificationError       string `json:"notification_error,omitempty"`
+	NotificationFailures    int    `json:"notification_failures"`
+	NotificationAttempts    int    `json:"notification_attempts"`
+	Storage                 string `json:"storage"`
+	WorkerRole              string `json:"worker_role"`
+	QueueMode               string `json:"queue_mode"`
+	Leadership              bool   `json:"leadership"`
+	QueueError              string `json:"queue_error,omitempty"`
+	ResourceSafetyVersion   int    `json:"resource_safety_version"`
+	RetentionDays           int    `json:"history_retention_days"`
+	AdaptiveVersion         int    `json:"adaptive_polling_version"`
+	EffectiveInterval       int    `json:"effective_polling_interval_seconds"`
+	NotifiedLiveInterval    int    `json:"notified_live_interval_seconds"`
+	PollingPhase            string `json:"polling_phase"`
+	OptimizationVersion     int    `json:"runtime_optimization_version"`
+	HeartbeatSeconds        int    `json:"heartbeat_interval_seconds"`
+	QueueRefreshes          int    `json:"queue_refreshes"`
+	PollingInterval         int    `json:"polling_interval_seconds"`
+	NextPoll                int64  `json:"next_poll_at,omitempty"`
+	PID                     int    `json:"pid"`
+	Host                    string `json:"host"`
+	Instance                string `json:"instance"`
+	Running                 bool   `json:"running"`
+	Updated                 int64  `json:"updated_at"`
+	Started                 int64  `json:"started_at"`
+	Mode                    string `json:"mode"`
+	Notification            string `json:"notification"`
+	State                   string `json:"detector_state"`
+	InWindow                bool   `json:"in_window"`
+	TemporaryOverrideActive bool   `json:"temporary_override_active"`
+	TemporaryOverrideUntil  string `json:"temporary_override_until,omitempty"`
+	TemporaryOverrideReason string `json:"temporary_override_reason,omitempty"`
+	LastObservation         int64  `json:"last_observation_at,omitempty"`
+	LastSent                int64  `json:"last_sent_at,omitempty"`
+	LastError               string `json:"last_error,omitempty"`
+	Pending                 any    `json:"pending"`
 }
 
 func ReadStatus(root string) (Status, error) {
@@ -250,7 +253,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 	var currentRoomID int64
 	currentInterval := c.PollingSeconds()
 	updateCadence := func() (bool, error) {
-		if c.Detector.Mode != "polling" || currentRoomID == 0 || !c.InWindow(nowTime()) {
+		if c.Detector.Mode != "polling" || currentRoomID == 0 || !c.InWindowWithOverride(root, nowTime()) {
 			return false, nil
 		}
 		phase, err := db.PollingPhase(currentRoomID)
@@ -298,7 +301,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 			next = nowTime().Add(time.Duration(currentInterval) * time.Second)
 		}
 		now := nowTime()
-		window := c.InWindow(now) && c.Platform.WorkerRole() != "sender"
+		window := c.InWindowWithOverride(root, now) && c.Platform.WorkerRole() != "sender"
 		if distributed && c.Platform.WorkerRole() != "sender" {
 			s.Leadership, e = leader.Leadership()
 			if e != nil {
@@ -307,6 +310,14 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 			window = window && s.Leadership
 		}
 		s.InWindow = window
+		ov := temporaryOverrideState(root, now)
+		s.TemporaryOverrideActive, s.TemporaryOverrideUntil, s.TemporaryOverrideReason = ov.Active, "", ""
+		if ov.Present {
+			s.TemporaryOverrideUntil = ov.Until
+		}
+		if ov.Active {
+			s.TemporaryOverrideReason = ov.Reason
+		}
 		if !window {
 			if e = cleanup(); e != nil {
 				s.State = "session_cleanup_failed"
@@ -355,7 +366,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 						next = nowTime().Add(RetryDelay(err, failures, currentInterval))
 						Event(root, "detector_error", s.LastError)
 					} else {
-						if ctx.Err() == nil && c.InWindow(nowTime()) {
+						if ctx.Err() == nil && c.InWindowWithOverride(root, nowTime()) {
 							var added bool
 							added, err = db.Observe(o, catchup, c.Notification.TTL)
 							if err != nil {
@@ -400,7 +411,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 						official = NewOfficial(c, h, o.RoomID)
 						err = official.Start(ctx)
 					}
-					if err == nil && c.InWindow(nowTime()) {
+					if err == nil && c.InWindowWithOverride(root, nowTime()) {
 						_, err = db.Observe(o, true, c.Notification.TTL)
 						if err == nil {
 							transcripts.Observe(o)
@@ -440,7 +451,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 					for err == nil {
 						select {
 						case o := <-official.Events:
-							if c.InWindow(nowTime()) {
+							if c.InWindowWithOverride(root, nowTime()) {
 								_, err = db.Observe(o, false, c.Notification.TTL)
 								if err == nil {
 									transcripts.Observe(o)
@@ -573,7 +584,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		case <-timer.Channel():
 		case <-changed:
 		case o := <-events:
-			if c.InWindow(nowTime()) && ctx.Err() == nil {
+			if c.InWindowWithOverride(root, nowTime()) && ctx.Err() == nil {
 				if _, e = db.Observe(o, false, c.Notification.TTL); e != nil {
 					timer.Stop()
 					return e

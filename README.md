@@ -118,3 +118,19 @@ make verify          # 原有完整质量检查（golangci-lint、测试、密�
 - 转写调用在独立分发协程中执行，单个事件 panic 只记录脱敏堆栈并继续处理后续开播/下播；状态心跳、日志拷贝协程 panic 同样被隔离。
 - 实例锁心跳协程 panic 时主动以非零码退出，避免锁失效后出现双实例重复通知。
 - 进程崩溃或被系统因内存不足（OOM）杀掉后，由监督进程拉起：macOS launchd `KeepAlive`（`ThrottleInterval` 20 秒），Linux systemd `Restart=always`；进度看门狗发现心跳或调度停滞时也会退出进程以触发重启。HTTP 处理 panic 由 tRPC recovery 过滤器兜底，返回错误而不影响进程。
+
+## 临时放行监控时间窗（override）
+
+正常情况下只在 `schedule.weekdays` 与 `start`–`end` 时间窗内轮询直播间。遇到临时加播（例如不在监控星期内的某一天临时开播）时，不必修改 `config.yaml`，可以写入一个到期自动失效的临时放行：
+
+```sh
+./dist/monitor override set --until 2026-12-24T23:59:59+08:00 --reason "周四临时加播"
+./dist/monitor override set --duration 4h --reason "临时加播"
+./dist/monitor override status
+./dist/monitor override clear
+```
+
+- 临时放行保存在 `var/temporary-override.json`（字段 `until`、`reason`、`created_at`），`--until` 与 `--duration` 必须二选一，且到期时间必须晚于当前时间。
+- 监控循环每轮都重新读取该文件，所以设置、清除后无需重启即可生效；到期后自动回到正常时间窗，文件可以保留，也可以用 `override clear` 删除。
+- `/status` 与 `monitor status` 会额外给出 `temporary_override_present`、`temporary_override_active`、`temporary_override_until`、`temporary_override_reason`、`normal_schedule_in_window`、`effective_in_window` 等字段。
+- 临时放行只影响是否轮询，不改变 `schedule.weekdays` 本身。
