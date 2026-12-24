@@ -226,6 +226,35 @@ func CLI(ctx context.Context, o Options) error {
 		}
 		return Run(ctx, o.Root, c, h)
 	case "probe":
+		rooms := c.Rooms()
+		if len(rooms) > 1 {
+			results := []map[string]any{}
+			failed := 0
+			for _, room := range rooms {
+				r, err := h.Probe(ctx, c.roomConfig(room))
+				item := map[string]any{"configured_room_id": room.RoomID}
+				if room.Name() != "" {
+					item["alias"] = room.Name()
+				}
+				if err != nil {
+					failed++
+					item["error"] = err.Error()
+				} else {
+					item["observation"] = r
+				}
+				results = append(results, item)
+			}
+			if e = Print(map[string]any{"rooms": results}); e != nil {
+				return e
+			}
+			if failed > 0 {
+				return fmt.Errorf("%d of %d rooms failed to probe", failed, len(rooms))
+			}
+			return nil
+		}
+		if len(rooms) == 1 {
+			c = c.roomConfig(rooms[0])
+		}
 		r, e := h.Probe(ctx, c)
 		if e != nil {
 			return e
@@ -235,10 +264,26 @@ func CLI(ctx context.Context, o Options) error {
 		if e = c.Credentials(); e != nil {
 			return e
 		}
+		rooms := c.Rooms()
+		probes := []map[string]any{}
 		if o.Probe {
-			r, e := h.Probe(ctx, c)
+			primary := c
+			if len(rooms) > 0 {
+				primary = c.roomConfig(rooms[0])
+			}
+			r, e := h.Probe(ctx, primary)
 			if e != nil {
 				return e
+			}
+			for _, room := range rooms[min(1, len(rooms)):] {
+				pr, err := h.Probe(ctx, c.roomConfig(room))
+				item := map[string]any{"room_id": room.RoomID, "ok": err == nil}
+				if err != nil {
+					item["error"] = err.Error()
+				} else {
+					item["live"] = pr.Live
+				}
+				probes = append(probes, item)
 			}
 			if o.OfficialAuth && c.Detector.Mode == "official" {
 				if e = AssertStopped(o.Root); e != nil {
@@ -255,14 +300,33 @@ func CLI(ctx context.Context, o Options) error {
 				}
 			}
 		}
-		return Print(map[string]any{"valid": true, "detector": c.Detector.Mode, "notification": c.Notification.Mode, "network_probe": o.Probe})
+		result := c.StartupSummary()
+		result["valid"], result["network_probe"] = true, o.Probe
+		if len(probes) > 0 {
+			result["additional_room_probes"] = probes
+		}
+		return Print(result)
 	case "test-notification":
 		if e = c.Credentials(); e != nil {
 			return e
 		}
 		f := Feishu{Config: c, HTTP: h}
-		if e = f.Send(ctx, "[B站订阅] tRPC-Go 真实通知测试。https://live.bilibili.com/"+fmtRoom(c.Subscription.RoomID), "test:"+ID()); e != nil {
-			return e
+		rooms := c.Rooms()
+		if len(rooms) == 0 {
+			rooms = []RoomSpec{{RoomID: c.Subscription.RoomID}}
+		}
+		for _, room := range rooms {
+			text := "[B站订阅] tRPC-Go 真实通知测试。https://live.bilibili.com/" + fmtRoom(room.RoomID)
+			if room.Name() != "" {
+				text = "[B站订阅] " + room.Name() + " tRPC-Go 真实通知测试。https://live.bilibili.com/" + fmtRoom(room.RoomID)
+			}
+			view := NoticeView{Template: "blue", Header: "🔔 B站开播提醒测试", Streamer: room.Name(), Room: room.RoomID, RealRoom: room.RoomID, Title: "tRPC-Go 真实通知测试", Link: "https://live.bilibili.com/" + fmtRoom(room.RoomID), Detected: time.Now().In(shanghai).Format("2006-01-02 15:04:05")}
+			if view.Streamer == "" {
+				view.Streamer = "房间 " + fmtRoom(room.RoomID)
+			}
+			if e = f.SendNotice(ctx, view, text, "test:"+ID()); e != nil {
+				return fmt.Errorf("room %d: %w", room.RoomID, e)
+			}
 		}
 		fmt.Println("Feishu accepted notification; verify chat visibility and phone separately")
 		return nil

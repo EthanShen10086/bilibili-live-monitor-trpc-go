@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,12 +18,24 @@ type Observation struct {
 	Start       string `json:"startTime,omitempty"`
 	At          int64  `json:"detectedAt"`
 	DisplayName string `json:"displayName,omitempty"`
+	Area        string `json:"area,omitempty"`
+	ParentArea  string `json:"parentArea,omitempty"`
+	// NotifyEnd asks the repository to enqueue a live-end notice when a
+	// previously live room is observed offline. Never persisted itself.
+	NotifyEnd bool  `json:"-"`
+	UID       int64 `json:"-"`
 }
 type Notice struct {
 	Observation
 	Key     string `json:"key"`
 	Catchup bool   `json:"catchup"`
+	// Kind is empty for live-start notices and "end" for live-end notices.
+	Kind string `json:"kind,omitempty"`
+	// EndedAt is the detection time (Unix ms) of a live-end notice.
+	EndedAt int64 `json:"endedAt,omitempty"`
 }
+
+func (n Notice) IsEnd() bool { return n.Kind == "end" }
 
 func NormalizeStart(v any) string {
 	var t time.Time
@@ -53,6 +67,9 @@ func ParseRoom(b []byte, requested int64, at time.Time) (Observation, error) {
 			Title  *string `json:"title"`
 			Start  any     `json:"live_time"`
 			Uname  string  `json:"uname"`
+			Area   string  `json:"area_name"`
+			Parent string  `json:"parent_area_name"`
+			UID    int64   `json:"uid"`
 		} `json:"data"`
 	}
 	if json.Unmarshal(b, &r) != nil || r.Code == nil {
@@ -68,7 +85,7 @@ func ParseRoom(b []byte, requested int64, at time.Time) (Observation, error) {
 	if d.RoomID != requested && d.Short != requested {
 		return Observation{}, &RemoteError{"Bilibili", "wrong_room", false}
 	}
-	return Observation{RoomID: d.RoomID, Live: *d.Live == 1, Title: *d.Title, Start: NormalizeStart(d.Start), At: at.UnixMilli(), DisplayName: d.Uname}, nil
+	return Observation{RoomID: d.RoomID, Live: *d.Live == 1, Title: *d.Title, Start: NormalizeStart(d.Start), At: at.UnixMilli(), DisplayName: d.Uname, Area: d.Area, ParentArea: d.Parent, UID: d.UID}, nil
 }
 
 func (h *HTTP) Probe(ctx context.Context, c Config) (Observation, error) {
@@ -83,5 +100,39 @@ func (h *HTTP) Probe(ctx context.Context, c Config) (Observation, error) {
 		}
 		return Observation{}, e
 	}
-	return ParseRoom(raw, c.Subscription.RoomID, time.Now())
+	o, err := ParseRoom(raw, c.Subscription.RoomID, time.Now())
+	if err == nil && o.DisplayName == "" && o.UID > 0 {
+		o.DisplayName = h.anchorName(ctx, o.UID)
+	}
+	return o, err
 }
+
+// anchorName resolves the streamer nickname once per uid and caches it.
+// Failures are ignored: the name is cosmetic and must never fail detection.
+func (h *HTTP) anchorName(ctx context.Context, uid int64) string {
+	if v, ok := anchorNames.Load(uid); ok {
+		if name, isString := v.(string); isString {
+			return name
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var r struct {
+		Code *int `json:"code"`
+		Data struct {
+			Info struct {
+				Uname string `json:"uname"`
+			} `json:"info"`
+		} `json:"data"`
+	}
+	if err := h.JSON(ctx, "GET", fmt.Sprintf("https://api.live.bilibili.com/live_user/v1/Master/info?uid=%d", uid), nil, nil, &r); err != nil || r.Code == nil || *r.Code != 0 {
+		return ""
+	}
+	name := strings.TrimSpace(r.Data.Info.Uname)
+	if name != "" {
+		anchorNames.Store(uid, name)
+	}
+	return name
+}
+
+var anchorNames sync.Map
