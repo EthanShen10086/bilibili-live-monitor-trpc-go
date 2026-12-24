@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/EthanShen10086/bilibili-live-monitor-trpc-go/internal/resource"
@@ -117,6 +118,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		return e
 	}
 	defer resource.Close(db)
+	db = endAwareRepository{Repository: db, enabled: c.LiveEndEnabled()}
 	// Only explicit Redis mode uses a cross-process observation cache. Default
 	// memory mode preserves fresh upstream polling and its existing timing.
 	if c.Platform.CacheMode() == "redis" && c.Platform.WorkerRole() != "sender" {
@@ -536,7 +538,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 			inFlight = job
 			s.Sending = true
 			s.NotificationAttempts++
-			go deliver(sendCtx, notify, FormatNotice(n, c.Subscription.RoomID), sendKey, job, messageID, deliveryDone)
+			go deliverNoticeAsync(sendCtx, notify, noticeView(n, c, deps.roomAliases), noticeText(n, c, deps.roomAliases), sendKey, job, messageID, deliveryDone)
 		}
 		s.NextPoll = 0
 		if !next.IsZero() {
@@ -595,4 +597,42 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		timer.Stop()
 	}
 	return nil
+}
+
+func deliverNoticeAsync(ctx context.Context, notify Notifier, v NoticeView, text, key string, job *Job, messageID string, done chan<- deliveryResult) {
+	result := deliveryResult{job: job, messageID: messageID}
+	defer func() {
+		if recover() != nil {
+			result.err = &RemoteError{"Notifier", "panic", false}
+		}
+		done <- result
+	}()
+	result.err = deliverNotice(ctx, notify, v, text, key)
+}
+
+func noticeAlias(n Notice, c Config, aliases *roomAliases) string {
+	if a := aliases.get(n.RoomID); a != "" {
+		return a
+	}
+	if a := aliases.get(c.Subscription.RoomID); a != "" {
+		return a
+	}
+	return c.roomAlias
+}
+
+func noticeView(n Notice, c Config, aliases *roomAliases) NoticeView {
+	return BuildNoticeView(n, c.Subscription.RoomID, noticeAlias(n, c, aliases))
+}
+
+// noticeText keeps the legacy live-start text byte-for-byte when no alias is configured.
+func noticeText(n Notice, c Config, aliases *roomAliases) string {
+	alias := noticeAlias(n, c, aliases)
+	if n.IsEnd() {
+		return BuildNoticeView(n, c.Subscription.RoomID, alias).Text()
+	}
+	text := FormatNotice(n, c.Subscription.RoomID)
+	if alias != "" {
+		text = strings.Replace(text, "[B站订阅] ", "[B站订阅] "+alias+" ", 1)
+	}
+	return text
 }

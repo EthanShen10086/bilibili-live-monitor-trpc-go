@@ -24,7 +24,7 @@
 
 ## 探针与可观测
 
-默认状态服务 `127.0.0.1:19029`；19028 是框架管理端口。
+默认状态服务 `127.0.0.1:19029`；19028 是框架管理端口。`LoadConfig` 拒绝非回环绑定，因此状态/管理面不依赖公网暴露。可选 `MONITOR_STATUS_TOKEN` 在令牌已配置时保护 `/status` 与 `/metrics`（`Authorization: Bearer` 或 `X-Monitor-Token`，常量时间比较）；未配置时保持本机默认无鉴权。`/livez`、`/readyz`、`/healthz` 仍供 supervisor、容器健康检查和本机 Nginx `/healthz` 使用。
 
 | 路径/命令 | 用途 |
 | --- | --- |
@@ -36,7 +36,7 @@
 
 健康探针均不缓存，窗口外和正常 standby 仍健康。通知失败不会伪装成成功。failed 历史记录在修复/人工重试或保留期清理之前持续告警，值班者必须处理。
 
-将 `deploy/observability/prometheus.yaml` 和 `alerts.yaml` 接入现有 Prometheus，再通过现有 Alertmanager 配置真实收件人。示例覆盖无法抓取、调度卡住、业务失败、死信和积压。指标只走回环/私网；Nginx 默认没有公开 `/metrics`、`/livez` 或 admin。宿主端口或 sender 数量改变时同步修改抓取目标。独立 sender 的状态尚未聚合成全局订阅面板。
+将 `deploy/observability/prometheus.yaml` 和 `alerts.yaml` 接入现有 Prometheus，再通过现有 Alertmanager 配置真实收件人。示例覆盖无法抓取、调度卡住、业务失败、死信和积压。指标只走回环/私网；Nginx 默认没有公开 `/metrics`、`/livez` 或 admin。若启用 `MONITOR_STATUS_TOKEN`，Prometheus 抓取 `/metrics` 需要同步配置 Bearer 头。宿主端口或 sender 数量改变时同步修改抓取目标。独立 sender 的状态尚未聚合成全局订阅面板。
 
 可选追踪：
 

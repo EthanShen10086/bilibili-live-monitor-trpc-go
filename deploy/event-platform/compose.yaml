@@ -182,7 +182,9 @@ services:
   apisix:
     image: apache/apisix:3.19.0-debian
     profiles: [apisix]
-    ports: ['443:443']
+    # Loopback publish avoids GitHub runner outbound-proxy on 127.0.0.2:443,
+    # which makes a wildcard 0.0.0.0:443 bind fail with address already in use.
+    ports: ['127.0.0.1:443:443']
     volumes:
       - ./gateway/apisix-config.yaml:/usr/local/apisix/conf/config.yaml:ro
       - ./generated/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
@@ -198,7 +200,7 @@ services:
   nginx:
     image: nginx:1.28.0-alpine
     profiles: [nginx]
-    ports: ['443:443']
+    ports: ['127.0.0.1:443:443']
     volumes:
       - ./generated/nginx.conf:/etc/nginx/nginx.conf:ro
       - ${TLS_DIR:?required}:/certs:ro

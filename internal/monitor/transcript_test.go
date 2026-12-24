@@ -287,6 +287,8 @@ func TestWorkerLiveOfflineTriggersTranscriptWithoutBlockingFeishu(t *testing.T) 
 	one := 1
 	c.Detector.Polling.IntervalMinutes = nil
 	c.Detector.Polling.Interval = &one
+	noEnd := false
+	c.Notification.NotifyLiveEnd = &noEnd // this test counts live-start deliveries only
 	c.Transcript = TranscriptConfig{Enabled: true, Target: defaultTranscriptTarget, TimeoutSeconds: 2}
 	rec := newRecordingTranscript()
 	var live atomic.Bool

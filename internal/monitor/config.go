@@ -27,6 +27,9 @@ type Config struct {
 	} `yaml:"maintenance"`
 	Subscription struct {
 		RoomID int64 `yaml:"room_id"`
+		// Rooms and RoomIDs optionally add more rooms. RoomID stays the primary room.
+		Rooms   []RoomSpec `yaml:"rooms,omitempty"`
+		RoomIDs []int64    `yaml:"room_ids,omitempty"`
 	} `yaml:"subscription"`
 	Detector struct {
 		Mode    string `yaml:"mode"`
@@ -56,7 +59,11 @@ type Config struct {
 			Webhook string `yaml:"webhook_env"`
 			Secret  string `yaml:"secret_env"`
 		} `yaml:"group"`
-		Private struct {
+		// Format selects "card" (interactive card, default) or "text" (legacy plain text).
+		Format string `yaml:"format,omitempty"`
+		// NotifyLiveEnd sends a live-end notice with the session duration. Default true.
+		NotifyLiveEnd *bool `yaml:"notify_live_end,omitempty"`
+		Private       struct {
 			AppID  string `yaml:"app_id_env"`
 			Secret string `yaml:"app_secret_env"`
 			IDType string `yaml:"receive_id_type"`
@@ -74,6 +81,10 @@ type Config struct {
 		} `yaml:"cloud"`
 	} `yaml:"deployment"`
 	Transcript TranscriptConfig `yaml:"transcript"`
+
+	// isolated marks a per-room derived configuration; roomAlias is its label.
+	isolated  bool
+	roomAlias string
 }
 
 // TranscriptConfig is optional. The zero value keeps transcription disabled.
@@ -173,8 +184,15 @@ func (c Config) Validate() error {
 	if v := c.Detector.Polling.NotifiedLiveMinutes; v != nil && (*v < 1 || *v > 60) {
 		return fmt.Errorf("notified_live_interval_minutes must be 1..60")
 	}
-	if c.Subscription.RoomID <= 0 {
-		return fmt.Errorf("invalid room_id")
+	rooms, err := c.roomTargets()
+	if err != nil {
+		return err
+	}
+	if len(rooms) > 1 && c.Detector.Mode == "official" {
+		return fmt.Errorf("multi-room monitoring requires detector.mode polling; official events are bound to one anchor")
+	}
+	if f := c.Notification.Format; f != "" && f != "card" && f != "text" {
+		return fmt.Errorf("notification.format must be card or text")
 	}
 	if c.Detector.Mode != "polling" && c.Detector.Mode != "official" {
 		return fmt.Errorf("invalid detector mode")
@@ -363,4 +381,49 @@ func (c TranscriptConfig) target() string {
 		return c.Target
 	}
 	return defaultTranscriptTarget
+}
+
+// CardNotifications reports whether interactive cards are used (default).
+func (c Config) CardNotifications() bool { return c.Notification.Format != "text" }
+
+// LiveEndEnabled reports whether live-end notices are sent (default true).
+func (c Config) LiveEndEnabled() bool {
+	return c.Notification.NotifyLiveEnd == nil || *c.Notification.NotifyLiveEnd
+}
+
+// NotificationFormat returns the effective notification format name.
+func (c Config) NotificationFormat() string {
+	if c.CardNotifications() {
+		return "card"
+	}
+	return "text"
+}
+
+// StartupSummary is a concise, secret-free description of the effective configuration.
+func (c Config) StartupSummary() map[string]any {
+	rooms := c.Rooms()
+	list := make([]map[string]any, 0, len(rooms))
+	for _, r := range rooms {
+		item := map[string]any{"room_id": r.RoomID}
+		if r.Name() != "" {
+			item["alias"] = r.Name()
+		}
+		list = append(list, item)
+	}
+	end := "enabled"
+	if !c.LiveEndEnabled() {
+		end = "disabled"
+	}
+	return map[string]any{
+		"rooms_monitored":       len(rooms),
+		"rooms":                 list,
+		"detector":              c.Detector.Mode,
+		"poll_interval_seconds": c.PollingSeconds(),
+		"notified_live_seconds": c.NotifiedLiveSeconds(),
+		"notification":          c.Notification.Mode,
+		"notification_format":   c.NotificationFormat(),
+		"live_end_notification": end,
+		"deployment":            c.Deployment.Active,
+		"storage":               c.Platform.StorageMode(),
+	}
 }

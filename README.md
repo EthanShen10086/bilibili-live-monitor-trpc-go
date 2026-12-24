@@ -49,6 +49,39 @@ Grafana 和 Alertmanager。启用平台需要显式部署，不改变原 CLI 的
 可选转写微服务默认关闭，不影响现有飞书开播提醒。将 `config.yaml` 中 `transcript.enabled` 设为 `true`，按环境填写 `transcript.target`（默认 `ip://127.0.0.1:19049`，Docker 可用 `ip://transcript-monitor:19049` 或环境变量 `TRANSCRIPT_TARGET`），并在 `.env` 配置可选的 `TRANSCRIPT_API_TOKEN`。监视房间开播时以原生 tRPC 调用 `StartLiveJob`，下播时调用 `StopLiveJob`；调用失败只记日志，不阻断飞书通知。`trpc_go.yaml` 含同名 client 配置，协议为 `trpc`。
 
 
+## 多房间监控与飞书卡片
+
+**多房间（完全兼容原单房间配置）**：保留 `subscription.room_id` 作为主房间，可追加 `rooms` / `room_ids`，也可用环境变量 `BILIBILI_ROOM_IDS`（逗号分隔，最多共 50 个房间）：
+
+```yaml
+subscription:
+  room_id: 1616            # 主房间，沿用原有 var/ 状态
+  rooms:
+    - room_id: 21452505
+      alias: 示例主播 A     # 可选别名（也可用 label），显示在通知中
+    - 7734200              # 也可直接写房间号
+  room_ids: [5050]
+```
+
+- 每个额外房间在 `var/rooms/room-<房间号>/` 下保存独立的 SQLite 状态、锁、`status.json` 和日志；PostgreSQL 模式下使用独立 scope `<subscription_id>-r<房间号>`。各房间独立记录直播状态和去重。
+- 某个额外房间检测失败或异常退出时会退避重启，不影响主房间和其他房间；主房间监控退出时进程仍按原行为退出。
+- 多房间仅支持 `detector.mode: polling`；`official` 模式绑定单个主播，配置多个房间会在启动校验时报错。
+- `probe` 与 `test-notification` 会覆盖全部房间；`check-config` 输出不含密钥的配置摘要（房间数、轮询间隔、通知方式与格式等），启动时也会写入日志。
+- 目前 `backup`、`retry-failed` 和主 `/status` 仍只针对主房间；额外房间的状态见各自目录下的 `var/status.json`。
+
+**飞书交互卡片**：开播/下播通知默认改为飞书交互卡片（`msg_type: interactive`），群机器人和应用私聊都支持：
+
+- 开播：绿色标题「🔴 主播名 开播了」（补发时为「🟢 主播名 正在直播」），展示主播、房间、分区、标题、开播时间和检测时间，底部「前往直播间」按钮。
+- 下播：灰色标题「⚫ 主播名 下播了」，额外展示下播检测时间和本场直播时长。下播通知默认开启，可用 `notification.notify_live_end: false` 关闭。
+- 主播名优先使用配置的别名，否则自动查询 B 站昵称（查询失败不影响检测），再退回「房间 房间号」。
+
+```yaml
+notification:
+  mode: feishu_group
+  format: card             # card（默认）或 text（旧版纯文本）
+  notify_live_end: true    # 是否发送下播通知，默认 true
+```
+
 ## 文档、PR 与变更记录
 
 - 每次功能、修复或行为变更合入 `main` 时，请同步更新 [CHANGELOG.md](CHANGELOG.md)，必要时更新本 README 或 `docs/`。
@@ -75,7 +108,9 @@ make verify          # 原有完整质量检查（golangci-lint、测试、密�
 ## 日志脱敏与 trace_id
 
 - `var/events.log` 写入前递归脱敏字符串、error、结构体、map 与切片中的 `SESSDATA`、`bili_jct`、`DedeUserID`、飞书/Lark Webhook、`Authorization`/`Bearer`、`app_secret`、`api_key`、token、secret、密码等。
+- `cmd/monitor` 与 `cmd/event-platform` 默认输出结构化 JSON 日志；启动失败与 `command_failed` 的 error 字段先经 `RedactSecrets` 再写出。
 - `status.json` 的 `last_error`、`notification_error`、`queue_error` 在写入和读取时脱敏，因此 HTTP `/status` 与 CLI `status` 不会输出密钥。
+- 状态/管理端口继续只监听回环。可选环境变量 `MONITOR_STATUS_TOKEN` 为 `/status` 与 `/metrics` 启用常量时间 Bearer 校验；未设置时保持本机无令牌访问。探针路径 `/livez`、`/readyz`、`/healthz` 不要求该令牌。
 - 每次直播会话生成一个 `trace_id`，开播 `StartLiveJob` 与下播 `StopLiveJob` 通过 tRPC 元数据 `trace_id` / `x-trace-id` / `traceparent` 传给转写服务；失败日志带 `trace_id` 与 `stage`，便于跨服务定位。
 
 ## 崩溃、OOM 与自动重启

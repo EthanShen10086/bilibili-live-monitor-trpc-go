@@ -89,7 +89,7 @@ func HandlerWithMetrics(root string, cache monitor.Cache, metrics http.Handler) 
 	mux.HandleFunc("/livez", probe(monitor.Status.Live))
 	mux.HandleFunc("/readyz", probe(monitor.Status.Ready))
 	mux.HandleFunc("/healthz", probe(monitor.Status.BusinessHealthy))
-	return mux
+	return withStatusAuth(mux, statusToken())
 }
 
 func LoadConfig(root string) (*trpc.Config, error) {
@@ -160,7 +160,7 @@ func Run(ctx context.Context, o monitor.Options) error {
 	h.SetObserver(telemetry)
 	defer h.Client.CloseIdleConnections()
 	go func() {
-		workerDone <- monitor.RunWithDependencies(workerCtx, o.Root, c, h, monitor.Dependencies{Observer: telemetry})
+		workerDone <- monitor.RunSupervised(workerCtx, o.Root, c, h, monitor.Dependencies{Observer: telemetry})
 	}()
 	go func() { serverDone <- server.Serve() }()
 	var runErr error

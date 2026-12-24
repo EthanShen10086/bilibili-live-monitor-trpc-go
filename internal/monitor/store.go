@@ -103,9 +103,20 @@ func (s *Store) Observe(o Observation, catchup bool, ttl int) (bool, error) {
 		return false, tx.Commit()
 	}
 	added := false
+	if endKey, endPayload, ok := liveEndJob(o, live, key, start, catchup); ok {
+		r, err := tx.Exec("INSERT OR IGNORE INTO jobs(key,payload,next,expires) VALUES(?,?,?,?)", endKey, endPayload, o.At, o.At+int64(ttl)*60000)
+		if err != nil {
+			return false, err
+		}
+		count, err := r.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		added = count > 0
+	}
 	if k != "" {
 		o.Start = actual
-		n := Notice{o, k, catchup}
+		n := Notice{Observation: o, Key: k, Catchup: catchup}
 		b, err := json.Marshal(n)
 		if err != nil {
 			return false, err
@@ -274,4 +285,20 @@ func (s *Store) OldestPending() (int64, error) {
 	var oldest sql.NullInt64
 	err := s.DB.QueryRow("SELECT MIN(CAST(json_extract(payload,'$.detectedAt') AS INTEGER)) FROM jobs WHERE status='pending'").Scan(&oldest)
 	return oldest.Int64, err
+}
+
+// liveEndJob builds the deduplicated live-end notice for a session that was
+// previously observed live and is now offline.
+func liveEndJob(o Observation, live int, key, start sql.NullString, catchup bool) (string, string, bool) {
+	if o.Live || !o.NotifyEnd || live != 1 || !key.Valid || key.String == "" {
+		return "", "", false
+	}
+	end := o
+	end.Start = start.String
+	n := Notice{Observation: end, Key: key.String + ":end", Catchup: catchup, Kind: "end", EndedAt: o.At}
+	b, err := json.Marshal(n)
+	if err != nil {
+		return "", "", false
+	}
+	return n.Key, string(b), true
 }
