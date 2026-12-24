@@ -67,7 +67,7 @@ Kafka 不经过网关。网关/API 停机不停止既有检测和发送；Kafka 
 
 保留 go.mod/go.sum 锁定模块。纯 Go 仍需首次下载并编译较大的 SQLite 模块，构建缓存不是运行依赖。Linux 用 systemd 用户服务和 linger，不要求公网业务端口；Mac 用登录用户 launchd。
 
-默认不连接外部 Redis/PostgreSQL；云端平台可选 pgx、go-redis 与 Redis Streams。检测、通知、数据库、队列和时钟通过接口注入；发送协程独立运行，结果由协调循环提交。独立 observability 包提供 Prometheus 和可选 OTLP，tRPC host 初始化插件、恢复过滤器和进度看门狗。建议云资源从 1 vCPU/1 GB 内存起，实际使用量运行后测量；大规模编译可在 Mac 交叉编译，避免占用小服务器内存。
+默认不连接外部 Redis/PostgreSQL；云端平台可选 pgx、go-redis 与 Redis Streams。检测、通知、数据库、队列和时钟通过接口注入；发送协程独立运行，结果由协调循环提交。独立 observability 包提供 Prometheus 和可选 OTLP，tRPC host 初始化插件、恢复过滤器和进度看门狗。状态/管理端口只绑定回环；可选 `MONITOR_STATUS_TOKEN` 保护 `/status` 与 `/metrics`。事件平台 API 使用 `platform_recovery` 过滤器，并将 `/metrics`、`/livez`、`/readyz` 列为网关私有路径。建议云资源从 1 vCPU/1 GB 内存起，实际使用量运行后测量；大规模编译可在 Mac 交叉编译，避免占用小服务器内存。
 
 ## 独立仓库边界
 
