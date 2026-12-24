@@ -91,7 +91,10 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 	if deps.Observer == nil {
 		deps.Observer = noopObserver{}
 	}
-	if deps.Transcript == nil {
+	if c.roomTranscriptOff {
+		// This room opted out of transcription; live notifications still run.
+		deps.Transcript = noopTranscript{}
+	} else if deps.Transcript == nil {
 		deps.Transcript = newTranscriptClient(c.Transcript)
 	}
 	deps.Notifier = observedNotifier{deps.Notifier, deps.Observer}

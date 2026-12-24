@@ -85,6 +85,9 @@ type Config struct {
 	// isolated marks a per-room derived configuration; roomAlias is its label.
 	isolated  bool
 	roomAlias string
+	// roomTranscriptOff is set on a derived per-room config whose room
+	// explicitly sets transcript_enabled: false.
+	roomTranscriptOff bool
 }
 
 // TranscriptConfig is optional. The zero value keeps transcription disabled.
@@ -408,6 +411,7 @@ func (c Config) StartupSummary() map[string]any {
 		if r.Name() != "" {
 			item["alias"] = r.Name()
 		}
+		item["transcript_enabled"] = c.roomTranscriptEnabled(r)
 		list = append(list, item)
 	}
 	end := "enabled"

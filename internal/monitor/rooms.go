@@ -20,6 +20,10 @@ type RoomSpec struct {
 	RoomID int64  `yaml:"room_id"`
 	Alias  string `yaml:"alias,omitempty"`
 	Label  string `yaml:"label,omitempty"`
+	// TranscriptEnabled optionally overrides the global transcript.enabled for
+	// this room only. nil inherits the global setting. Feishu live-start and
+	// live-end notifications are unaffected.
+	TranscriptEnabled *bool `yaml:"transcript_enabled,omitempty"`
 }
 
 func (r *RoomSpec) UnmarshalYAML(node *yaml.Node) error {
@@ -99,10 +103,15 @@ func (c Config) roomTargets() ([]RoomSpec, error) {
 			if rooms[i].Name() == "" && r.Name() != "" {
 				rooms[i].Alias, rooms[i].Label = r.Name(), ""
 			}
+			// The legacy subscription.room_id entry carries no per-room flags, so a
+			// later duplicate listing of the same room may supply transcript_enabled.
+			if rooms[i].TranscriptEnabled == nil && r.TranscriptEnabled != nil {
+				rooms[i].TranscriptEnabled = r.TranscriptEnabled
+			}
 			continue
 		}
 		index[r.RoomID] = len(rooms)
-		r = RoomSpec{RoomID: r.RoomID, Alias: r.Name()}
+		r = RoomSpec{RoomID: r.RoomID, Alias: r.Name(), TranscriptEnabled: r.TranscriptEnabled}
 		rooms = append(rooms, r)
 	}
 	if len(rooms) == 0 {
@@ -131,7 +140,19 @@ func (c Config) roomConfig(r RoomSpec) Config {
 	rc.Subscription.RoomIDs = nil
 	rc.isolated = true
 	rc.roomAlias = r.Name()
+	if r.TranscriptEnabled != nil {
+		rc.Transcript.Enabled = *r.TranscriptEnabled
+		rc.roomTranscriptOff = !*r.TranscriptEnabled
+	}
 	return rc
+}
+
+// roomTranscriptEnabled reports the effective transcription switch of a room.
+func (c Config) roomTranscriptEnabled(r RoomSpec) bool {
+	if r.TranscriptEnabled != nil {
+		return *r.TranscriptEnabled
+	}
+	return c.Transcript.Enabled
 }
 
 // secondaryRoot is the isolated state directory of a non-primary room.

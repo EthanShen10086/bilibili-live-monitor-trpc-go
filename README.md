@@ -68,6 +68,7 @@ subscription:
 - 多房间仅支持 `detector.mode: polling`；`official` 模式绑定单个主播，配置多个房间会在启动校验时报错。
 - `probe` 与 `test-notification` 会覆盖全部房间；`check-config` 输出不含密钥的配置摘要（房间数、轮询间隔、通知方式与格式等），启动时也会写入日志。
 - 目前 `backup`、`retry-failed` 和主 `/status` 仍只针对主房间；额外房间的状态见各自目录下的 `var/status.json`。
+- **按房间开关转写**：`subscription.rooms` 中的条目可设置 `transcript_enabled: true|false`，仅覆盖该房间的全局 `transcript.enabled`；不设置时继承全局值。设为 `false` 的房间仍照常发送开播 / 下播飞书通知，但不会创建转写客户端，也不会调用 `StartLiveJob` / `StopLiveJob`。例如 `rooms: [{room_id: 1616, alias: zettaranc, transcript_enabled: false}, {room_id: 23564349, alias: 呆咪, transcript_enabled: true}]`。`check-config` 摘要中每个房间会显示生效后的 `transcript_enabled`。
 
 **飞书交互卡片**：开播/下播通知默认改为飞书交互卡片（`msg_type: interactive`），群机器人和应用私聊都支持：
 
