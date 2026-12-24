@@ -157,10 +157,21 @@ func (s *PostgresStore) Observe(o Observation, catchup bool, ttl int) (bool, err
 		}
 	}
 	added := false
+	if endKey, endPayload, ok := liveEndJob(o, live, key, start, catchup); ok {
+		r, e := tx.ExecContext(cc, "INSERT INTO lm_jobs(scope,key,payload,next,expires) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", s.Scope, endKey, endPayload, o.At, o.At+int64(ttl)*60000)
+		if e != nil {
+			return false, e
+		}
+		n, err := r.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		added = n > 0
+	}
 	sameSession := o.Live && live == 1 && key.Valid && key.String == k
 	if k != "" && !sameSession {
 		o.Start = actual
-		b, err := json.Marshal(Notice{o, k, catchup})
+		b, err := json.Marshal(Notice{Observation: o, Key: k, Catchup: catchup})
 		if err != nil {
 			return false, err
 		}

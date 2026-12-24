@@ -4,12 +4,19 @@
 
 ## [Unreleased]
 
+### 多房间监控与飞书卡片
+- 新增多房间监控：`subscription.rooms`（支持房间号或 `{room_id, alias|label}`）、`subscription.room_ids` 与环境变量 `BILIBILI_ROOM_IDS`；原 `subscription.room_id` 仍为主房间，单房间配置与状态完全兼容。额外房间在 `var/rooms/room-<id>/` 独立保存状态、锁与日志（PostgreSQL 使用独立 scope），失败时退避重启且不影响其他房间；多房间要求 `detector.mode: polling`。
+- 开播通知默认改为飞书交互卡片（绿色标题、主播、房间、分区、标题、时间与「前往直播间」按钮），群机器人与应用私聊均支持；`notification.format: text` 可恢复旧版纯文本。
+- 新增下播通知（灰色卡片，含直播时长），默认开启，可用 `notification.notify_live_end: false` 关闭。
+- 主播名优先使用别名，否则按 uid 查询并缓存 B 站昵称，查询失败不影响检测。
+- `check-config` 与启动日志输出不含密钥的配置摘要；`probe`、`test-notification` 覆盖全部房间。
+- 范围说明：`backup`、`retry-failed` 与主 `/status` 目前仍只针对主房间，以保持本次改动聚焦。
+
 ### 安全、可观测性与 CI 基线
 - 新增 `.github/dependabot.yml`：每周分组更新 `gomod` 与 `github-actions`。
 - GitHub Actions 工作流与 job 均声明最小 `permissions: contents: read`，并将 `actions/checkout`、`actions/setup-go`、`actions/upload-artifact` 固定到具体 commit SHA。
 - `cmd/monitor` 启动/失败日志改为经脱敏的结构化 JSON；`command_failed` 不再输出原始 error 文本。事件平台入口共用同一 JSON 脱敏 logger。
 - 状态服务继续强制回环监听。配置 `MONITOR_STATUS_TOKEN` 后，`/status` 与 `/metrics` 使用常量时间 Bearer 校验；`/livez`、`/readyz`、`/healthz` 保持开放以便探针。未配置令牌时本地默认行为不变。
-- 事件平台 `trpc_go.yaml` 增加 `platform_recovery` 过滤器，HTTP panic 返回框架错误而不泄露内部细节。
 - 事件平台 APISIX/Nginx 改为只发布 `127.0.0.1:443`。部分 GitHub runner 的 `outbound-proxy` 占用 `127.0.0.2:443` 时，通配绑定 `0.0.0.0:443` 会失败；契约测试仍通过本机 `api.localhost` 访问入口。
 
 ## [0.3.0] - 2026-12-23

@@ -97,7 +97,22 @@ func (f *Feishu) access(ctx context.Context) (string, error) {
 	return f.token, nil
 }
 
+// Send delivers a plain-text message.
 func (f *Feishu) Send(ctx context.Context, text, key string) error {
+	return f.send(ctx, nil, text, key)
+}
+
+// SendNotice delivers a live notice as an interactive card when cards are
+// enabled (default) and as legacy plain text otherwise. text is the plain-text
+// rendering used for text mode.
+func (f *Feishu) SendNotice(ctx context.Context, v NoticeView, text, key string) error {
+	if !f.Config.CardNotifications() {
+		return f.send(ctx, nil, text, key)
+	}
+	return f.send(ctx, v.Card(), text, key)
+}
+
+func (f *Feishu) send(ctx context.Context, card map[string]any, text, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := f.Config.Notification
@@ -106,7 +121,11 @@ func (f *Feishu) Send(ctx context.Context, text, key string) error {
 	}
 	if c.Mode == "feishu_group" {
 		stamp := fmtRoom(time.Now().Unix())
-		e := f.HTTP.JSON(ctx, "POST", f.credential(c.Group.Webhook), jsonBody(map[string]any{"timestamp": stamp, "sign": FeishuSign(stamp, f.credential(c.Group.Secret)), "msg_type": "text", "content": map[string]string{"text": text}}), nil, &r)
+		payload := map[string]any{"timestamp": stamp, "sign": FeishuSign(stamp, f.credential(c.Group.Secret)), "msg_type": "text", "content": map[string]string{"text": text}}
+		if card != nil {
+			payload = map[string]any{"timestamp": stamp, "sign": FeishuSign(stamp, f.credential(c.Group.Secret)), "msg_type": "interactive", "card": card}
+		}
+		e := f.HTTP.JSON(ctx, "POST", f.credential(c.Group.Webhook), jsonBody(payload), nil, &r)
 		if e != nil {
 			return e
 		}
@@ -118,7 +137,11 @@ func (f *Feishu) Send(ctx context.Context, text, key string) error {
 			return e
 		}
 		hash := sha256.Sum256([]byte(key))
-		e = f.HTTP.JSON(ctx, "POST", "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type="+c.Private.IDType, jsonBody(map[string]any{"receive_id": f.credential(c.Private.ID), "msg_type": "text", "content": string(jsonBody(map[string]string{"text": text})), "uuid": hex.EncodeToString(hash[:])[:32]}), map[string]string{"Authorization": "Bearer " + token}, &r)
+		msgType, content := "text", string(jsonBody(map[string]string{"text": text}))
+		if card != nil {
+			msgType, content = "interactive", string(jsonBody(card))
+		}
+		e = f.HTTP.JSON(ctx, "POST", "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type="+c.Private.IDType, jsonBody(map[string]any{"receive_id": f.credential(c.Private.ID), "msg_type": msgType, "content": content, "uuid": hex.EncodeToString(hash[:])[:32]}), map[string]string{"Authorization": "Bearer " + token}, &r)
 		if e != nil {
 			return e
 		}
