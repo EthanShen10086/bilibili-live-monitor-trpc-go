@@ -25,6 +25,13 @@ type TemporaryOverride struct {
 // and callers must fall back to the normal schedule.
 func ReadTemporaryOverride(root string) (*TemporaryOverride, error) {
 	b, err := os.ReadFile(filepath.Join(root, TemporaryOverrideFile))
+	if os.IsNotExist(err) {
+		// Secondary rooms run in <root>/var/rooms/room-<id>; they share the
+		// deployment-wide override stored in <root>/var/temporary-override.json.
+		if parent, ok := secondaryParentRoot(root); ok {
+			b, err = os.ReadFile(filepath.Join(parent, TemporaryOverrideFile))
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -36,6 +43,18 @@ func ReadTemporaryOverride(root string) (*TemporaryOverride, error) {
 		return nil, fmt.Errorf("invalid temporary override until")
 	}
 	return &o, nil
+}
+
+// secondaryParentRoot returns the deployment root when root is a secondary
+// room state directory (<root>/var/rooms/room-<id>).
+func secondaryParentRoot(root string) (string, bool) {
+	clean := filepath.Clean(root)
+	roomsDir := filepath.Dir(clean)
+	varDir := filepath.Dir(roomsDir)
+	if !strings.HasPrefix(filepath.Base(clean), secondaryPrefix) || filepath.Base(roomsDir) != "rooms" || filepath.Base(varDir) != "var" {
+		return "", false
+	}
+	return filepath.Dir(varDir), true
 }
 
 // TemporaryOverrideState describes the override as seen at a given instant.

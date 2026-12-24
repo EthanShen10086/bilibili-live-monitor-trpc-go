@@ -136,3 +136,29 @@ func TestOverrideCLI(t *testing.T) {
 		t.Fatal("clear did not remove override")
 	}
 }
+
+func TestSecondaryRoomSharesTemporaryOverride(t *testing.T) {
+	c := overrideTestConfig()
+	thursday := time.Date(2026, 12, 24, 21, 45, 0, 0, time.FixedZone("CST", 8*3600))
+	root := t.TempDir()
+	secondary := secondaryRoot(root, 23564349)
+	if err := os.MkdirAll(filepath.Join(secondary, "var"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if c.InWindowWithOverride(secondary, thursday) {
+		t.Fatal("no override anywhere must keep secondary room outside window")
+	}
+	until := time.Date(2026, 12, 24, 23, 59, 59, 0, time.FixedZone("CST", 8*3600))
+	if _, err := SetTemporaryOverride(root, until, "周四临时加播", thursday); err != nil {
+		t.Fatal(err)
+	}
+	if !c.InWindowWithOverride(root, thursday) || !c.InWindowWithOverride(secondary, thursday) {
+		t.Fatal("deployment override must apply to primary and secondary rooms")
+	}
+	if c.InWindowWithOverride(secondary, until) {
+		t.Fatal("expired override must not apply to secondary room")
+	}
+	if parent, ok := secondaryParentRoot(root); ok {
+		t.Fatalf("deployment root must not be treated as secondary: %s", parent)
+	}
+}

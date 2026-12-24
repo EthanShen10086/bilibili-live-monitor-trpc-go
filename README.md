@@ -134,3 +134,5 @@ make verify          # 原有完整质量检查（golangci-lint、测试、密�
 - 监控循环每轮都重新读取该文件，所以设置、清除后无需重启即可生效；到期后自动回到正常时间窗，文件可以保留，也可以用 `override clear` 删除。
 - `/status` 与 `monitor status` 会额外给出 `temporary_override_present`、`temporary_override_active`、`temporary_override_until`、`temporary_override_reason`、`normal_schedule_in_window`、`effective_in_window` 等字段。
 - 临时放行只影响是否轮询，不改变 `schedule.weekdays` 本身。
+
+- 多房间监控时，附加房间（`var/rooms/room-<id>/`）共用部署根目录的 `var/temporary-override.json`，一次临时放行对所有监控房间生效。

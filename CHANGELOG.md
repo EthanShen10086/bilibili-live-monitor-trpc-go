@@ -9,6 +9,8 @@
 - 监控循环每轮重新读取临时放行文件，设置或清除后无需重启；在正常时间窗外且临时放行有效时照常轮询、发送开播提醒并触发可选的直播转写。
 - `/status` 与 `monitor status` 新增 `temporary_override_*`、`normal_schedule_in_window`、`effective_in_window` 字段。
 - 新增 `internal/monitor/override_test.go` 覆盖设置、到期、清除与时间窗判断。
+- 多房间监控中，附加房间运行在 `var/rooms/room-<id>/` 独立状态目录。临时放行现在对附加房间同样生效：附加房间在自己的目录里找不到 `var/temporary-override.json` 时，会读取部署根目录的 `var/temporary-override.json`，因此一次 `override set` 会同时放行主房间和所有附加房间。附加房间沿用同一份 `transcript` 配置，开播 / 下播时同样调用转写服务的 `StartLiveJob` / `StopLiveJob`。
+- 新增 `TestSecondaryRoomSharesTemporaryOverride`。
 
 ### 多房间监控与飞书卡片
 - 新增多房间监控：`subscription.rooms`（支持房间号或 `{room_id, alias|label}`）、`subscription.room_ids` 与环境变量 `BILIBILI_ROOM_IDS`；原 `subscription.room_id` 仍为主房间，单房间配置与状态完全兼容。额外房间在 `var/rooms/room-<id>/` 独立保存状态、锁与日志（PostgreSQL 使用独立 scope），失败时退避重启且不影响其他房间；多房间要求 `detector.mode: polling`。
