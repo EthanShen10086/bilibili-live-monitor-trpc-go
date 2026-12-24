@@ -12,7 +12,7 @@ import (
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	slog.SetDefault(monitor.NewLogger(os.Stderr))
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	o, e := monitor.ParseOptions(os.Args[1:])
@@ -30,7 +30,7 @@ func main() {
 		}
 	}
 	if e != nil {
-		slog.Error("command_failed", "error", e.Error())
+		slog.Error("command_failed", "error", monitor.SafeLogReason(e))
 		if closeLogs != nil {
 			closeLogs()
 		}

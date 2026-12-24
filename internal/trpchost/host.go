@@ -89,7 +89,7 @@ func HandlerWithMetrics(root string, cache monitor.Cache, metrics http.Handler) 
 	mux.HandleFunc("/livez", probe(monitor.Status.Live))
 	mux.HandleFunc("/readyz", probe(monitor.Status.Ready))
 	mux.HandleFunc("/healthz", probe(monitor.Status.BusinessHealthy))
-	return mux
+	return withStatusAuth(mux, statusToken())
 }
 
 func LoadConfig(root string) (*trpc.Config, error) {

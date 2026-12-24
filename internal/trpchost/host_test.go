@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,6 +44,17 @@ func TestFrameworkConfigLoopback(t *testing.T) {
 	c, e := LoadConfig("../..")
 	if e != nil || c.Server.Service[0].IP != "127.0.0.1" {
 		t.Fatal(c, e)
+	}
+}
+
+func TestFrameworkConfigRejectsNonLoopback(t *testing.T) {
+	root := t.TempDir()
+	yaml := "server:\n  service:\n    - name: trpc.live.monitor.Status\n      ip: 0.0.0.0\n      port: 19029\n      protocol: http\n  admin:\n    ip: 127.0.0.1\n    port: 19028\n"
+	if err := os.WriteFile(filepath.Join(root, "trpc_go.yaml"), []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(root); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatal(err)
 	}
 }
 
