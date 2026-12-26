@@ -137,3 +137,9 @@ make verify          # 原有完整质量检查（golangci-lint、测试、密�
 - 临时放行只影响是否轮询，不改变 `schedule.weekdays` 本身。
 
 - 多房间监控时，附加房间（`var/rooms/room-<id>/`）共用部署根目录的 `var/temporary-override.json`，一次临时放行对所有监控房间生效。
+
+## 跨时间窗续盯与延迟下播时长
+
+- 时间窗或临时放行结束时，如果某个房间仍处于直播状态，监控不会停止，而是按 `notified_live_interval_minutes` 的低频间隔继续轮询该房间，直到检测到真正下播；这时的下播通知即使在时间窗外也会发送。续盯最长到开播后 18 小时。未开播的房间在时间窗外不会被轮询，续盯期间也不会在排班外记录新的直播场次。
+- 监控会记录每场直播最后一次确认在线的时间（`last_live_at`）。如果下播是在最后确认在线之后很久才检测到的（超过 `max(30 分钟, 3 × notified_live_interval_minutes)`，例如电脑休眠或服务中断），下播通知的直播时长显示为 `未知（监控曾中断，最后确认在线 YYYY-MM-DD HH:MM:SS）`，不会把中断时间算进直播时长。
+- `/status` 的 `cross_window_tail: true` 表示当前正在时间窗外续盯仍在直播的房间。

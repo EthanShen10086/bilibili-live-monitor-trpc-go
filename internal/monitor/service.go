@@ -47,6 +47,7 @@ type Status struct {
 	Notification            string `json:"notification"`
 	State                   string `json:"detector_state"`
 	InWindow                bool   `json:"in_window"`
+	CrossWindowTail         bool   `json:"cross_window_tail"`
 	TemporaryOverrideActive bool   `json:"temporary_override_active"`
 	TemporaryOverrideUntil  string `json:"temporary_override_until,omitempty"`
 	TemporaryOverrideReason string `json:"temporary_override_reason,omitempty"`
@@ -121,7 +122,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		return e
 	}
 	defer resource.Close(db)
-	db = endAwareRepository{Repository: db, enabled: c.LiveEndEnabled()}
+	db = endAwareRepository{Repository: db, enabled: c.LiveEndEnabled(), staleAfterMs: staleOfflineGap(c).Milliseconds()}
 	// Only explicit Redis mode uses a cross-process observation cache. Default
 	// memory mode preserves fresh upstream polling and its existing timing.
 	if c.Platform.CacheMode() == "redis" && c.Platform.WorkerRole() != "sender" {
@@ -274,6 +275,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 	}
 	failures := 0
 	wasWindow := false
+	tailing := false
 	catchup := true
 	blocked := false
 	var official *Official
@@ -313,6 +315,16 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 			window = window && s.Leadership
 		}
 		s.InWindow = window
+		// Cross-window tail: a room tracked as live keeps being polled at the
+		// low notified-live cadence after the window closes, until it goes offline
+		// or the safety cap (CrossWindowTailCap after start) is reached.
+		tail := false
+		if !window && c.Platform.WorkerRole() != "sender" && (!distributed || s.Leadership) {
+			if tail, _, e = crossWindowTail(db, now); e != nil {
+				return e
+			}
+		}
+		s.CrossWindowTail = tail
 		ov := temporaryOverrideState(root, now)
 		s.TemporaryOverrideActive, s.TemporaryOverrideUntil, s.TemporaryOverrideReason = ov.Active, "", ""
 		if ov.Present {
@@ -321,7 +333,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		if ov.Active {
 			s.TemporaryOverrideReason = ov.Reason
 		}
-		if !window {
+		if !window && !tail {
 			if e = cleanup(); e != nil {
 				s.State = "session_cleanup_failed"
 				s.LastError = e.Error()
@@ -342,10 +354,24 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 			}
 			s.PollingPhase = "outside_window"
 			wasWindow = false
+			tailing = false
 			catchup = true
 			next = time.Time{}
+			// Pending notices (e.g. a live-end detected after midnight) are still
+			// delivered below; only polling stops outside the window.
 		} else {
-			if !wasWindow {
+			if tail {
+				if !tailing {
+					next = time.Time{}
+				}
+				tailing = true
+				if c.Detector.Mode == "polling" {
+					currentInterval = c.NotifiedLiveSeconds()
+					s.PollingPhase = "cross_window_tail"
+					s.EffectiveInterval = currentInterval
+					s.State = "healthy"
+				}
+			} else if !wasWindow {
 				catchup = true
 				next = time.Time{}
 				if c.Detector.Mode == "polling" {
@@ -354,7 +380,9 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 					s.EffectiveInterval = currentInterval
 				}
 			}
-			wasWindow = true
+			// While tailing outside the window, remember that the window is closed so
+			// the next window opening re-initialises the normal polling cadence.
+			wasWindow = !tail
 			if c.Detector.Mode == "polling" {
 				if !blocked && !now.Before(next) {
 					o, err := deps.Detector.Probe(ctx, c)
@@ -369,13 +397,24 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 						next = nowTime().Add(RetryDelay(err, failures, currentInterval))
 						Event(root, "detector_error", s.LastError)
 					} else {
-						if ctx.Err() == nil && c.InWindowWithOverride(root, nowTime()) {
+						if ctx.Err() == nil && (tail || c.InWindowWithOverride(root, nowTime())) {
 							var added bool
-							added, err = db.Observe(o, catchup, c.Notification.TTL)
+							record := true
+							if tail && !c.InWindowWithOverride(root, nowTime()) {
+								o, record, err = tailObservation(db, o)
+								if err != nil {
+									return err
+								}
+							}
+							if record {
+								added, err = db.Observe(o, catchup, c.Notification.TTL)
+							}
 							if err != nil {
 								return err
 							}
-							transcripts.Observe(o)
+							if record {
+								transcripts.Observe(o)
+							}
 							catchup = false
 							s.LastObservation = o.At
 							queue.Dirty = queue.Dirty || added
@@ -388,6 +427,9 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 						s.State = "healthy"
 						s.LastError = ""
 						next = nowTime().Add(time.Duration(currentInterval) * time.Second)
+						if tail {
+							next = nowTime().Add(time.Duration(c.NotifiedLiveSeconds()) * time.Second)
+						}
 					}
 				}
 			} else {
@@ -414,7 +456,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 						official = NewOfficial(c, h, o.RoomID)
 						err = official.Start(ctx)
 					}
-					if err == nil && c.InWindowWithOverride(root, nowTime()) {
+					if err == nil && (tail || c.InWindowWithOverride(root, nowTime())) {
 						_, err = db.Observe(o, true, c.Notification.TTL)
 						if err == nil {
 							transcripts.Observe(o)
@@ -454,7 +496,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 					for err == nil {
 						select {
 						case o := <-official.Events:
-							if c.InWindowWithOverride(root, nowTime()) {
+							if tail || c.InWindowWithOverride(root, nowTime()) {
 								_, err = db.Observe(o, false, c.Notification.TTL)
 								if err == nil {
 									transcripts.Observe(o)
@@ -563,7 +605,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 			queueDeadline = time.Time{}
 		}
 		deadline := Earliest(after.Add(WorkerHeartbeat), queue.NextCheck, queueDeadline, nextCleanup, boundary, nextStream)
-		if window && !blocked && (c.Detector.Mode == "polling" || official == nil) {
+		if (window || tail) && !blocked && (c.Detector.Mode == "polling" || official == nil) {
 			deadline = Earliest(deadline, next)
 		}
 		var events <-chan Observation
@@ -587,7 +629,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		case <-timer.Channel():
 		case <-changed:
 		case o := <-events:
-			if c.InWindowWithOverride(root, nowTime()) && ctx.Err() == nil {
+			if (tail || c.InWindowWithOverride(root, nowTime())) && ctx.Err() == nil {
 				if _, e = db.Observe(o, false, c.Notification.TTL); e != nil {
 					timer.Stop()
 					return e

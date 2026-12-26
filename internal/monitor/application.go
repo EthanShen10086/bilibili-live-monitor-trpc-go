@@ -118,11 +118,13 @@ func deliverNotice(ctx context.Context, notify Notifier, v NoticeView, text, key
 // endAwareRepository enables live-end notices for observations stored by a worker.
 type endAwareRepository struct {
 	Repository
-	enabled bool
+	enabled      bool
+	staleAfterMs int64
 }
 
 func (r endAwareRepository) Observe(o Observation, catchup bool, ttl int) (bool, error) {
 	o.NotifyEnd = r.enabled
+	o.StaleAfterMs = r.staleAfterMs
 	return r.Repository.Observe(o, catchup, ttl)
 }
 
@@ -142,4 +144,14 @@ func deliver(ctx context.Context, notify Notifier, text, key string, job *Job, m
 		done <- result
 	}()
 	result.err = notify.Send(ctx, text, key)
+}
+
+// ActiveLiveSession forwards the optional live-session lookup to the backing repository.
+func (r endAwareRepository) ActiveLiveSession() (LiveSession, error) {
+	if reader, ok := r.Repository.(interface {
+		ActiveLiveSession() (LiveSession, error)
+	}); ok {
+		return reader.ActiveLiveSession()
+	}
+	return LiveSession{}, nil
 }

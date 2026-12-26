@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY,payload TEXT NOT NULL,statu
 		resource.Close(db)
 		return nil, e
 	}
+	if e = ensureSQLiteColumn(db, "observations", "last_live_at", "INTEGER"); e != nil {
+		resource.Close(db)
+		return nil, e
+	}
 	if e = os.Chmod(file, 0o600); e != nil {
 		resource.Close(db)
 		return nil, e
@@ -66,7 +70,8 @@ func (s *Store) Observe(o Observation, catchup bool, ttl int) (bool, error) {
 	defer resource.Rollback(tx)
 	var live int
 	var start, key sql.NullString
-	e = tx.QueryRow("SELECT live,start,key FROM observations WHERE room=?", o.RoomID).Scan(&live, &start, &key)
+	var lastLive sql.NullInt64
+	e = tx.QueryRow("SELECT live,start,key,last_live_at FROM observations WHERE room=?", o.RoomID).Scan(&live, &start, &key, &lastLive)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return false, e
 	}
@@ -93,17 +98,30 @@ func (s *Store) Observe(o Observation, catchup bool, ttl int) (bool, error) {
 	if o.Live {
 		l = 1
 	}
+	sameSession := o.Live && live == 1 && key.Valid && key.String == k
+	nextLastLive := lastLive
+	if o.Live {
+		// Remember when this session was last confirmed live. A legacy row
+		// without last_live_at keeps NULL until its next live observation.
+		if !sameSession || !lastLive.Valid || o.At-lastLive.Int64 >= lastLivePersistStepMs {
+			nextLastLive = sql.NullInt64{Int64: o.At, Valid: o.At > 0}
+		}
+	}
 	if errors.Is(e, sql.ErrNoRows) || live != l || start.String != actual || key.String != k {
-		_, e = tx.Exec("INSERT OR REPLACE INTO observations(room,live,start,key) VALUES(?,?,?,?)", o.RoomID, l, nullable(actual), nullable(k))
+		_, e = tx.Exec("INSERT OR REPLACE INTO observations(room,live,start,key,last_live_at) VALUES(?,?,?,?,?)", o.RoomID, l, nullable(actual), nullable(k), nullableInt(nextLastLive))
 		if e != nil {
 			return false, e
 		}
+	} else if o.Live && nextLastLive != lastLive {
+		if _, e = tx.Exec("UPDATE observations SET last_live_at=? WHERE room=?", nullableInt(nextLastLive), o.RoomID); e != nil {
+			return false, e
+		}
 	}
-	if o.Live && live == 1 && key.Valid && key.String == k {
+	if sameSession {
 		return false, tx.Commit()
 	}
 	added := false
-	if endKey, endPayload, ok := liveEndJob(o, live, key, start, catchup); ok {
+	if endKey, endPayload, ok := liveEndJob(o, live, key, start, lastLive, catchup); ok {
 		r, err := tx.Exec("INSERT OR IGNORE INTO jobs(key,payload,next,expires) VALUES(?,?,?,?)", endKey, endPayload, o.At, o.At+int64(ttl)*60000)
 		if err != nil {
 			return false, err
@@ -289,16 +307,106 @@ func (s *Store) OldestPending() (int64, error) {
 
 // liveEndJob builds the deduplicated live-end notice for a session that was
 // previously observed live and is now offline.
-func liveEndJob(o Observation, live int, key, start sql.NullString, catchup bool) (string, string, bool) {
+func liveEndJob(o Observation, live int, key, start sql.NullString, lastLive sql.NullInt64, catchup bool) (string, string, bool) {
 	if o.Live || !o.NotifyEnd || live != 1 || !key.Valid || key.String == "" {
 		return "", "", false
 	}
 	end := o
 	end.Start = start.String
 	n := Notice{Observation: end, Key: key.String + ":end", Catchup: catchup, Kind: "end", EndedAt: o.At}
+	if ref, delayed := delayedEndDetection(o, lastLive, start); delayed {
+		n.EndDelayed, n.LastLiveAt = true, ref
+	}
 	b, err := json.Marshal(n)
 	if err != nil {
 		return "", "", false
 	}
 	return n.Key, string(b), true
+}
+
+// lastLivePersistStepMs throttles last_live_at writes so unchanged live
+// observations keep avoiding writes; the stale-gap threshold is >= 30 minutes,
+// so a <=30s lag in the persisted timestamp is irrelevant.
+const lastLivePersistStepMs = 30 * 1000
+
+func nullableInt(v sql.NullInt64) any {
+	if !v.Valid {
+		return nil
+	}
+	return v.Int64
+}
+
+// ensureSQLiteColumn adds a column to an existing table when it is missing
+// (backwards-compatible, idempotent schema migration).
+func ensureSQLiteColumn(db *sql.DB, table, column, decl string) error {
+	rows, err := db.Query("SELECT name FROM pragma_table_info(?)", table)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var name string
+		if err = rows.Scan(&name); err != nil {
+			resource.Close(rows)
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	err = rows.Err()
+	resource.Close(rows)
+	if err != nil || found {
+		return err
+	}
+	_, err = db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + decl)
+	return err
+}
+
+// LiveSession is the persisted live-tracking state of one room.
+type LiveSession struct {
+	RoomID     int64
+	Live       bool
+	Start      string
+	Key        string
+	LastLiveAt int64 // Unix ms of the last observation that confirmed the room live; 0 if unknown.
+}
+
+// ActiveLiveSession returns the tracked session of this worker's room.
+// Each room worker owns an isolated SQLite database with at most one tracked row.
+func (s *Store) ActiveLiveSession() (LiveSession, error) {
+	var ls LiveSession
+	var live int
+	var start, key sql.NullString
+	var last sql.NullInt64
+	err := s.DB.QueryRow("SELECT room,live,start,key,last_live_at FROM observations ORDER BY live DESC, room LIMIT 1").Scan(&ls.RoomID, &live, &start, &key, &last)
+	if errors.Is(err, sql.ErrNoRows) {
+		return LiveSession{}, nil
+	}
+	if err != nil {
+		return LiveSession{}, err
+	}
+	ls.Live, ls.Start, ls.Key, ls.LastLiveAt = live == 1, start.String, key.String, last.Int64
+	return ls, nil
+}
+
+// delayedEndDetection reports whether an offline detection at o.At is too far
+// from the last confirmed-live time to trust EndedAt-Start as the duration.
+// Legacy rows without last_live_at fall back to the session start.
+func delayedEndDetection(o Observation, lastLive sql.NullInt64, start sql.NullString) (int64, bool) {
+	if o.StaleAfterMs <= 0 {
+		return 0, false
+	}
+	ref := int64(0)
+	if lastLive.Valid && lastLive.Int64 > 0 {
+		ref = lastLive.Int64
+	} else if start.Valid && start.String != "" {
+		if t, err := time.Parse(time.RFC3339, start.String); err == nil {
+			ref = t.UnixMilli()
+		}
+	}
+	if ref <= 0 {
+		return 0, false
+	}
+	return ref, o.At-ref > o.StaleAfterMs
 }

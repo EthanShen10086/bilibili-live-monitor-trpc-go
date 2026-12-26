@@ -24,6 +24,9 @@ type Observation struct {
 	// previously live room is observed offline. Never persisted itself.
 	NotifyEnd bool  `json:"-"`
 	UID       int64 `json:"-"`
+	// StaleAfterMs is the maximum gap between the last confirmed-live time and
+	// an offline detection that still counts as a timely detection. Never persisted itself.
+	StaleAfterMs int64 `json:"-"`
 }
 type Notice struct {
 	Observation
@@ -33,6 +36,12 @@ type Notice struct {
 	Kind string `json:"kind,omitempty"`
 	// EndedAt is the detection time (Unix ms) of a live-end notice.
 	EndedAt int64 `json:"endedAt,omitempty"`
+	// EndDelayed is set when the offline detection happened long after the
+	// session was last confirmed live (sleep, outage, monitoring gap), so
+	// EndedAt-Start would overstate the live duration.
+	EndDelayed bool `json:"endDelayed,omitempty"`
+	// LastLiveAt is the last time (Unix ms) the session was confirmed live.
+	LastLiveAt int64 `json:"lastLiveAt,omitempty"`
 }
 
 func (n Notice) IsEnd() bool { return n.Kind == "end" }
