@@ -61,6 +61,10 @@ func OpenPostgres(ctx context.Context, c Config) (*PostgresStore, error) {
 	if err == nil && (room != c.Subscription.RoomID || binding != subscriptionBinding(c)) {
 		err = fmt.Errorf("subscription scope is already bound to another room")
 	}
+	if err == nil && apply {
+		// Backwards-compatible additive column: last confirmed-live time.
+		_, err = tx.ExecContext(cc, "ALTER TABLE lm_observations ADD COLUMN IF NOT EXISTS last_live_at bigint")
+	}
 	if err == nil {
 		err = tx.Commit()
 	}
@@ -121,7 +125,8 @@ func (s *PostgresStore) Observe(o Observation, catchup bool, ttl int) (bool, err
 	}
 	var live int
 	var start, key sql.NullString
-	err = tx.QueryRowContext(cc, "SELECT live,start,key FROM lm_observations WHERE scope=$1 AND room=$2", s.Scope, o.RoomID).Scan(&live, &start, &key)
+	var lastLive sql.NullInt64
+	err = tx.QueryRowContext(cc, "SELECT live,start,key,last_live_at FROM lm_observations WHERE scope=$1 AND room=$2", s.Scope, o.RoomID).Scan(&live, &start, &key, &lastLive)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
@@ -149,15 +154,24 @@ func (s *PostgresStore) Observe(o Observation, catchup bool, ttl int) (bool, err
 		l = 1
 	}
 	changed := missing || live != l || start.String != actual || key.String != k
+	sameLiveSession := o.Live && live == 1 && key.Valid && key.String == k
+	nextLastLive := lastLive
+	if o.Live && (!sameLiveSession || !lastLive.Valid || o.At-lastLive.Int64 >= lastLivePersistStepMs) {
+		nextLastLive = sql.NullInt64{Int64: o.At, Valid: o.At > 0}
+	}
 	if changed {
-		_, err = tx.ExecContext(cc, `INSERT INTO lm_observations(scope,room,live,start,key) VALUES($1,$2,$3,$4,$5)
- ON CONFLICT(scope,room) DO UPDATE SET live=excluded.live,start=excluded.start,key=excluded.key`, s.Scope, o.RoomID, l, nullable(actual), nullable(k))
+		_, err = tx.ExecContext(cc, `INSERT INTO lm_observations(scope,room,live,start,key,last_live_at) VALUES($1,$2,$3,$4,$5,$6)
+ ON CONFLICT(scope,room) DO UPDATE SET live=excluded.live,start=excluded.start,key=excluded.key,last_live_at=excluded.last_live_at`, s.Scope, o.RoomID, l, nullable(actual), nullable(k), nullableInt(nextLastLive))
 		if err != nil {
+			return false, err
+		}
+	} else if o.Live && nextLastLive != lastLive {
+		if _, err = tx.ExecContext(cc, "UPDATE lm_observations SET last_live_at=$1 WHERE scope=$2 AND room=$3", nullableInt(nextLastLive), s.Scope, o.RoomID); err != nil {
 			return false, err
 		}
 	}
 	added := false
-	if endKey, endPayload, ok := liveEndJob(o, live, key, start, catchup); ok {
+	if endKey, endPayload, ok := liveEndJob(o, live, key, start, lastLive, catchup); ok {
 		r, e := tx.ExecContext(cc, "INSERT INTO lm_jobs(scope,key,payload,next,expires) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", s.Scope, endKey, endPayload, o.At, o.At+int64(ttl)*60000)
 		if e != nil {
 			return false, e
@@ -476,4 +490,23 @@ func (s *PostgresStore) OldestPending() (int64, error) {
 	var oldest sql.NullInt64
 	err := s.DB.QueryRowContext(cc, "SELECT MIN((payload::jsonb->>'detectedAt')::bigint) FROM lm_jobs WHERE scope=$1 AND status='pending'", s.Scope).Scan(&oldest)
 	return oldest.Int64, err
+}
+
+// ActiveLiveSession returns the tracked session of this subscription scope.
+func (s *PostgresStore) ActiveLiveSession() (LiveSession, error) {
+	cc, cancel := s.timeout()
+	defer cancel()
+	var ls LiveSession
+	var live int
+	var start, key sql.NullString
+	var last sql.NullInt64
+	err := s.DB.QueryRowContext(cc, "SELECT room,live,start,key,last_live_at FROM lm_observations WHERE scope=$1 ORDER BY live DESC, room LIMIT 1", s.Scope).Scan(&ls.RoomID, &live, &start, &key, &last)
+	if errors.Is(err, sql.ErrNoRows) {
+		return LiveSession{}, nil
+	}
+	if err != nil {
+		return LiveSession{}, err
+	}
+	ls.Live, ls.Start, ls.Key, ls.LastLiveAt = live == 1, start.String, key.String, last.Int64
+	return ls, nil
 }

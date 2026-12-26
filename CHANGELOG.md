@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### 跨监控窗口下播检测与延迟下播时长修正
+- 已处于直播状态的房间在监控时间窗（或临时放行）结束后，不再立即停止轮询，而是按开播通知后的低频间隔（`notified_live_interval_minutes`）继续续盯，直到真正下播；续盯期间检测到的下播通知会在时间窗外正常发送。续盯最长持续到开播后 18 小时，防止上游状态卡住时无限轮询。
+- 未开播的房间在时间窗外仍不轮询；续盯期间如果原场次已结束且房间以新的开播时间再次开播，只结束原场次，新场次等到下一个时间窗再记录，不会在排班外新开直播会话。
+- SQLite 与 PostgreSQL 的观测表新增 `last_live_at`（最后确认在线时间），旧库启动时自动补列，兼容旧数据；同一场直播期间最多每 30 秒写一次。
+- 下播检测时间距离最后确认在线超过 `max(30 分钟, 3 × notified_live_interval_minutes)` 时（电脑休眠、服务中断、监控空档），下播卡片不再用「检测时间 − 开播时间」计算直播时长，而是显示 `未知（监控曾中断，最后确认在线 YYYY-MM-DD HH:MM:SS）`。旧数据没有 `last_live_at` 时以开播时间作为参照。
+- `/status` 新增 `cross_window_tail` 字段，续盯期间 `polling_phase` 为 `cross_window_tail`。
+- 新增 `internal/monitor/cross_window_test.go`，覆盖跨窗口续盯到下播并发送下播通知、未开播房间窗外不轮询、窗外补发待发送通知、延迟下播显示真实未知时长、正常下播保持精确时长与旧库迁移、续盯上限与新场次保护、延迟判定阈值。
+
 ### 按房间开关直播转写
 - `subscription.rooms` 条目新增可选字段 `transcript_enabled`（`*bool`）：未设置时继承全局 `transcript.enabled`，设置后仅对该房间生效。
 - `transcript_enabled: false` 的房间保留开播 / 下播飞书通知，但使用空转写客户端，不再触发转写服务的 `StartLiveJob` / `StopLiveJob`。

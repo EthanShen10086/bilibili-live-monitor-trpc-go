@@ -103,6 +103,14 @@ func BuildNoticeView(n Notice, room int64, alias string) NoticeView {
 		if !start.IsZero() {
 			v.Duration = formatLiveDuration(time.UnixMilli(detected).Sub(start))
 		}
+		// A detection long after the last confirmed-live observation (sleep,
+		// outage, monitoring gap) would overstate EndedAt-Start, so say so.
+		if n.EndDelayed {
+			v.Duration = "未知（监控曾中断）"
+			if n.LastLiveAt > 0 {
+				v.Duration = "未知（监控曾中断，最后确认在线 " + time.UnixMilli(n.LastLiveAt).In(shanghai).Format("2006-01-02 15:04:05") + "）"
+			}
+		}
 	case n.Catchup:
 		v.Template = "green"
 		v.Header = "🟢 " + v.Streamer + " 正在直播"
