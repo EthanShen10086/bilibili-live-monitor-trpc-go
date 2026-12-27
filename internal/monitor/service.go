@@ -303,7 +303,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		if changed, err := updateCadence(); err != nil {
 			return err
 		} else if changed {
-			next = nowTime().Add(time.Duration(currentInterval) * time.Second)
+			next = nowTime().Add(PollDelay(currentInterval))
 		}
 		now := nowTime()
 		window := c.InWindowWithOverride(root, now) && c.Platform.WorkerRole() != "sender"
@@ -426,9 +426,9 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 						failures = 0
 						s.State = "healthy"
 						s.LastError = ""
-						next = nowTime().Add(time.Duration(currentInterval) * time.Second)
+						next = nowTime().Add(PollDelay(currentInterval))
 						if tail {
-							next = nowTime().Add(time.Duration(c.NotifiedLiveSeconds()) * time.Second)
+							next = nowTime().Add(PollDelay(c.NotifiedLiveSeconds()))
 						}
 					}
 				}

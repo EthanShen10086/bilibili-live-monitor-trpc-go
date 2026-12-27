@@ -16,6 +16,8 @@ import (
 	"github.com/EthanShen10086/bilibili-live-monitor-trpc-go/internal/resource"
 )
 
+const browserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 type RemoteError struct {
 	Service, Code string
 	Retry         bool
@@ -49,6 +51,7 @@ func (h *HTTP) JSON(ctx context.Context, method, url string, body []byte, header
 		return &RemoteError{"HTTP", "request", false}
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", browserUserAgent)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -123,4 +126,19 @@ func RetryDelay(err error, attempt, base int) time.Duration {
 		delay = throttled.After
 	}
 	return delay
+}
+
+// PollDelay adds small bounded additive jitter (up to min(3s, 5% of interval))
+// so multi-room polls do not fire on the exact same millisecond and never poll
+// sooner than the configured interval.
+func PollDelay(intervalSeconds int) time.Duration {
+	if intervalSeconds <= 0 {
+		return 0
+	}
+	base := time.Duration(intervalSeconds) * time.Second
+	maxJitter := min(3*time.Second, base/20)
+	if maxJitter <= 0 {
+		return base
+	}
+	return base + time.Duration(rand.Int64N(int64(maxJitter)+1))
 }
