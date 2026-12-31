@@ -102,7 +102,8 @@ make verify          # 原有完整质量检查（golangci-lint、测试、密�
 ## Git hooks 与 CI
 
 - `.githooks/pre-commit`：先执行本机全局 `~/.git-hooks/pre-commit`（它会继续调用 `.git/hooks` 中原有的质量门禁和提交信息规范），再检查暂存的 Go 文件是否已 `gofmt`、Python 文件语法、`go vet`，并拦截 `.env`、`var/`、`dist/`、明文密钥赋值、`ghp_`/`sk-` 令牌和飞书 Webhook 地址（`$VAR` 占位符放行）。
-- `.githooks/pre-push`：先执行全局 `pre-push`，再扫描待推送提交中的敏感文件和密钥，并运行 `gofmt`、`go vet`、`go test`。
+- `.githooks/pre-commit`：除 `gofmt`、`go vet` 与密钥防护外，若本机已安装 `gitleaks` 会自动执行暂存区密钥扫描。
+- `.githooks/pre-push`：先执行全局 `pre-push`，再扫描待推送提交中的敏感文件和密钥，并运行 `gofmt`、`go vet`、`go test` 与 `golangci-lint run`（含 `gocyclo` 圈复杂度上限 `30`）。
 - `commit-msg`、`prepare-commit-msg`、`post-commit`、`post-checkout`、`post-merge` 透传给全局同名 hook。
 - GitHub Actions（`.github/workflows/ci.yml`）：`gofmt`、`go vet`、`go test`、`go test -race -count=1 ./...`、`linux/amd64` 与 `darwin/arm64` 交叉编译、原有 `make verify`/密钥历史扫描/冒烟测试，以及 PR 文档门禁。
 
@@ -113,6 +114,12 @@ make verify          # 原有完整质量检查（golangci-lint、测试、密�
 - `status.json` 的 `last_error`、`notification_error`、`queue_error` 在写入和读取时脱敏，因此 HTTP `/status` 与 CLI `status` 不会输出密钥。
 - 状态/管理端口继续只监听回环。可选环境变量 `MONITOR_STATUS_TOKEN` 为 `/status` 与 `/metrics` 启用常量时间 Bearer 校验；未设置时保持本机无令牌访问。探针路径 `/livez`、`/readyz`、`/healthz` 不要求该令牌。
 - 每次直播会话生成一个 `trace_id`，开播 `StartLiveJob` 与下播 `StopLiveJob` 通过 tRPC 元数据 `trace_id` / `x-trace-id` / `traceparent` 传给转写服务；失败日志带 `trace_id` 与 `stage`，便于跨服务定位。
+
+## 可观测指标、内存软上限与日志轮转
+
+- `/metrics` 暴露黄金业务、B 站风控、飞书投递与进程健康指标：`live_monitor_health`、`live_monitor_pending_jobs`、`live_monitor_publish_to_push_seconds`、`live_monitor_poll_duration_seconds`、`live_monitor_bili_api_requests_total`、`live_monitor_bili_api_duration_seconds`、`live_monitor_bili_risk_events_total`（追踪 `412`/`403`/`429` 与 `-352`/`-401`/`-412`/`-509`/`-799`）、`live_monitor_bili_risk_backoff_seconds`、`live_monitor_feishu_requests_total`、`live_monitor_feishu_duration_seconds`、`live_monitor_process_rss_bytes` 与 `live_monitor_process_start_time_seconds`。
+- 未显式设置 `GOMEMLIMIT` 时，`cmd/monitor` 启动自动应用 `512 MiB` 软内存上限（`debug.SetMemoryLimit`），避免本机 OOM。
+- `var/events.log`、`var/error.log` 与 `var/service.log` 采用线程安全日志轮转：单文件最大 `10 MB`，最多保留 `5` 份历史归档，自动清理超过 `14` 天的过期备份。
 
 ## 崩溃、OOM 与自动重启
 

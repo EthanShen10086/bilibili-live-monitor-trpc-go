@@ -68,7 +68,7 @@ func ReadStatus(root string) (Status, error) {
 	return s, e
 }
 
-func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, deps Dependencies) (runErr error) {
+func resolveDependencies(c Config, h *HTTP, deps Dependencies) Dependencies {
 	defaults := defaultDependencies(c, h)
 	if deps.Detector == nil {
 		deps.Detector = defaults.Detector
@@ -88,7 +88,6 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 	if deps.OpenCache == nil {
 		deps.OpenCache = defaults.OpenCache
 	}
-	nowTime := deps.Clock.Now
 	if deps.Observer == nil {
 		deps.Observer = noopObserver{}
 	}
@@ -99,6 +98,596 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		deps.Transcript = newTranscriptClient(c.Transcript)
 	}
 	deps.Notifier = observedNotifier{deps.Notifier, deps.Observer}
+	return deps
+}
+
+func initialStatus(c Config, host string, now time.Time) Status {
+	phase := "awaiting_start"
+	if c.Detector.Mode == "official" {
+		phase = "official"
+	}
+	return Status{
+		PID:                   os.Getpid(),
+		Host:                  host,
+		Instance:              ID(),
+		Running:               true,
+		Started:               now.UnixMilli(),
+		Mode:                  c.Detector.Mode,
+		PollingInterval:       c.PollingSeconds(),
+		Notification:          c.Notification.Mode,
+		State:                 "starting",
+		Storage:               c.Platform.StorageMode(),
+		WorkerRole:            c.Platform.WorkerRole(),
+		QueueMode:             c.Platform.QueueMode(),
+		ResourceSafetyVersion: 1,
+		RetentionDays:         c.HistoryRetentionDays(),
+		AdaptiveVersion:       1,
+		EffectiveInterval:     c.PollingSeconds(),
+		NotifiedLiveInterval:  c.NotifiedLiveSeconds(),
+		PollingPhase:          phase,
+		OptimizationVersion:   1,
+		HeartbeatSeconds:      int(WorkerHeartbeat / time.Second),
+		NotificationState:     "healthy",
+	}
+}
+
+type workerLoop struct {
+	root            string
+	c               Config
+	h               *HTTP
+	deps            Dependencies
+	lifeCtx         context.Context
+	db              Repository
+	leader          Leadership
+	distributed     bool
+	streams         TaskQueue
+	queue           QueueSchedule
+	writer          *statusReporter
+	transcripts     *transcriptDispatcher
+	s               Status
+	deliveryDone    chan deliveryResult
+	inFlight        *Job
+	cancelDelivery  context.CancelFunc
+	next            time.Time
+	nextCleanup     time.Time
+	nextStream      time.Time
+	currentRoomID   int64
+	currentInterval int
+	failures        int
+	wasWindow       bool
+	tailing         bool
+	catchup         bool
+	blocked         bool
+	official        *Official
+}
+
+func (w *workerLoop) now() time.Time { return w.deps.Clock.Now() }
+
+func (w *workerLoop) report() error {
+	now := w.now()
+	w.s.Pending = w.queue.Counts
+	w.s.OldestPending = w.queue.OldestPending
+	w.s.QueueRefreshes = w.queue.Refreshes
+	w.s.Progress = now.UnixMilli()
+	w.s.Updated = w.s.Progress
+	w.deps.Observer.Report(w.s)
+	return w.writer.Report(w.s, now, false)
+}
+
+func (w *workerLoop) finishDelivery(result deliveryResult) error {
+	w.inFlight = nil
+	if w.cancelDelivery != nil {
+		w.cancelDelivery()
+	}
+	w.s.Sending = false
+	w.queue.Dirty = true
+	if result.err == nil {
+		if err := w.db.Sent(result.job.Key); err != nil {
+			return err
+		}
+		sentTime := w.now()
+		w.s.LastSent = sentTime.UnixMilli()
+		w.s.NotificationError = ""
+		w.s.NotificationState = "healthy"
+		w.s.NotificationFailures = 0
+		var sentNotice Notice
+		if json.Unmarshal([]byte(result.job.Payload), &sentNotice) == nil {
+			ev, lat := publishToPushLatency(sentNotice, sentTime)
+			recordPublishToPush(w.deps.Observer, ev, lat)
+		}
+		Event(w.root, "notice_sent", map[string]any{"key": result.job.Key, "sent_at": w.s.LastSent})
+	} else {
+		if err := w.db.Failed(result.job, result.err, w.now()); err != nil {
+			return err
+		}
+		w.s.NotificationError = result.err.Error()
+		w.s.NotificationState = "blocked"
+		if Retryable(result.err) {
+			w.s.NotificationState = "retrying"
+		}
+		w.s.NotificationFailures++
+		Event(w.root, "notification_error", w.s.NotificationError)
+	}
+	if result.messageID != "" && w.streams != nil {
+		if err := w.streams.Ack(w.lifeCtx, result.messageID); err != nil {
+			w.s.QueueError = "Redis acknowledgement unavailable; task state is durable"
+		}
+	}
+	return nil
+}
+
+func (w *workerLoop) drainDelivery() error {
+	if w.inFlight == nil {
+		return nil
+	}
+	var result deliveryResult
+	select {
+	case result = <-w.deliveryDone:
+	case <-time.After(42 * time.Second):
+		w.cancelDelivery()
+		return fmt.Errorf("notification drain timed out")
+	}
+	err := w.finishDelivery(result)
+	if refreshErr := w.queue.Refresh(w.now()); err == nil {
+		err = refreshErr
+	}
+	w.s.Pending = w.queue.Counts
+	w.s.OldestPending = w.queue.OldestPending
+	return err
+}
+
+func (w *workerLoop) updateCadence() (bool, error) {
+	if w.c.Detector.Mode != "polling" || w.currentRoomID == 0 || !w.c.InWindowWithOverride(w.root, w.now()) {
+		return false, nil
+	}
+	phase, err := w.db.PollingPhase(w.currentRoomID)
+	if err != nil {
+		return false, err
+	}
+	interval := w.c.PollingSeconds()
+	if phase == "notified_live" {
+		interval = w.c.NotifiedLiveSeconds()
+	}
+	changed := interval != w.currentInterval
+	w.currentInterval = interval
+	w.s.PollingPhase, w.s.EffectiveInterval = phase, interval
+	return changed, nil
+}
+
+func (w *workerLoop) cleanupOfficial() error {
+	if w.official == nil {
+		return nil
+	}
+	cc, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := w.official.Stop(cc); err != nil {
+		return err
+	}
+	w.official = nil
+	return nil
+}
+
+func (w *workerLoop) evaluateWindow(now time.Time) (bool, bool, error) {
+	window := w.c.InWindowWithOverride(w.root, now) && w.c.Platform.WorkerRole() != "sender"
+	if w.distributed && w.c.Platform.WorkerRole() != "sender" {
+		var err error
+		w.s.Leadership, err = w.leader.Leadership()
+		if err != nil {
+			return false, false, fmt.Errorf("scheduling leadership unavailable")
+		}
+		window = window && w.s.Leadership
+	}
+	w.s.InWindow = window
+	tail := false
+	if !window && w.c.Platform.WorkerRole() != "sender" && (!w.distributed || w.s.Leadership) {
+		var err error
+		if tail, _, err = crossWindowTail(w.db, now); err != nil {
+			return false, false, err
+		}
+	}
+	w.s.CrossWindowTail = tail
+	ov := temporaryOverrideState(w.root, now)
+	w.s.TemporaryOverrideActive, w.s.TemporaryOverrideUntil, w.s.TemporaryOverrideReason = ov.Active, "", ""
+	if ov.Present {
+		w.s.TemporaryOverrideUntil = ov.Until
+	}
+	if ov.Active {
+		w.s.TemporaryOverrideReason = ov.Reason
+	}
+	return window, tail, nil
+}
+
+func (w *workerLoop) handleOutsideWindow(ctx context.Context) (bool, error) {
+	if err := w.cleanupOfficial(); err != nil {
+		w.s.State = "session_cleanup_failed"
+		w.s.LastError = err.Error()
+		if err = w.report(); err != nil {
+			return false, err
+		}
+		if Pause(ctx, WorkerHeartbeat) != nil {
+			return true, nil
+		}
+		return true, nil
+	}
+	w.s.State = "outside_window"
+	if w.distributed && !w.s.Leadership && w.c.Platform.WorkerRole() != "sender" {
+		w.s.State = "standby"
+	}
+	if w.c.Platform.WorkerRole() == "sender" {
+		w.s.State = "healthy"
+	}
+	w.s.PollingPhase = "outside_window"
+	w.wasWindow = false
+	w.tailing = false
+	w.catchup = true
+	w.next = time.Time{}
+	setBiliRiskBackoff(w.deps.Observer, 0)
+	return false, nil
+}
+
+func (w *workerLoop) enterWindow(tail bool) {
+	if tail {
+		if !w.tailing {
+			w.next = time.Time{}
+		}
+		w.tailing = true
+		if w.c.Detector.Mode == "polling" {
+			w.currentInterval = w.c.NotifiedLiveSeconds()
+			w.s.PollingPhase = "cross_window_tail"
+			w.s.EffectiveInterval = w.currentInterval
+			w.s.State = "healthy"
+		}
+	} else if !w.wasWindow {
+		w.catchup = true
+		w.next = time.Time{}
+		if w.c.Detector.Mode == "polling" {
+			w.currentInterval = w.c.PollingSeconds()
+			w.s.PollingPhase = "awaiting_start"
+			w.s.EffectiveInterval = w.currentInterval
+		}
+	}
+	w.wasWindow = !tail
+}
+
+func (w *workerLoop) pollOnce(ctx context.Context, now time.Time, tail bool) error {
+	if w.blocked || now.Before(w.next) {
+		return nil
+	}
+	pollStart := time.Now()
+	o, err := w.deps.Detector.Probe(ctx, w.c)
+	if err != nil {
+		recordPollDuration(w.deps.Observer, time.Since(pollStart))
+		w.failures++
+		w.blocked = !Retryable(err)
+		w.s.State = "retrying"
+		if w.blocked {
+			w.s.State = "blocked"
+		}
+		w.s.LastError = err.Error()
+		delay := RetryDelay(err, w.failures, w.currentInterval)
+		setBiliRiskBackoff(w.deps.Observer, delay)
+		w.next = w.now().Add(delay)
+		Event(w.root, "detector_error", w.s.LastError)
+		return nil
+	}
+	if ctx.Err() == nil && (tail || w.c.InWindowWithOverride(w.root, w.now())) {
+		if err := w.recordObservation(o, tail); err != nil {
+			recordPollDuration(w.deps.Observer, time.Since(pollStart))
+			return err
+		}
+	}
+	recordPollDuration(w.deps.Observer, time.Since(pollStart))
+	setBiliRiskBackoff(w.deps.Observer, 0)
+	w.failures = 0
+	w.s.State = "healthy"
+	w.s.LastError = ""
+	w.next = w.now().Add(PollDelay(w.currentInterval))
+	if tail {
+		w.next = w.now().Add(PollDelay(w.c.NotifiedLiveSeconds()))
+	}
+	return nil
+}
+
+func (w *workerLoop) recordObservation(o Observation, tail bool) error {
+	var added bool
+	var err error
+	record := true
+	if tail && !w.c.InWindowWithOverride(w.root, w.now()) {
+		o, record, err = tailObservation(w.db, o)
+		if err != nil {
+			return err
+		}
+	}
+	if record {
+		added, err = w.db.Observe(o, w.catchup, w.c.Notification.TTL)
+		if err != nil {
+			return err
+		}
+		w.transcripts.Observe(o)
+	}
+	w.catchup = false
+	w.s.LastObservation = o.At
+	w.queue.Dirty = w.queue.Dirty || added
+	w.currentRoomID = o.RoomID
+	_, err = w.updateCadence()
+	return err
+}
+
+func (w *workerLoop) stepOfficial(ctx context.Context, now time.Time, tail bool) (bool, error) {
+	if w.s.State == "session_cleanup_failed" && w.official != nil {
+		if ce := w.cleanupOfficial(); ce != nil {
+			w.s.LastError = ce.Error()
+			if err := w.report(); err != nil {
+				return false, err
+			}
+			if pauseErr := Pause(ctx, WorkerHeartbeat); pauseErr != nil {
+				return true, nil
+			}
+			return true, nil
+		}
+		w.s.State = "retrying"
+		if w.blocked {
+			w.s.State = "blocked"
+		}
+		w.next = w.now().Add(Backoff(w.failures+1, 10))
+	}
+	if !w.blocked && w.official == nil && !now.Before(w.next) {
+		skip, err := w.startOfficial(ctx, tail)
+		if skip || err != nil {
+			return skip, err
+		}
+	}
+	if w.official != nil {
+		w.drainOfficial(ctx, tail)
+	}
+	return false, nil
+}
+
+func (w *workerLoop) startOfficial(ctx context.Context, tail bool) (bool, error) {
+	o, err := w.deps.Detector.Probe(ctx, w.c)
+	if err == nil {
+		w.official = NewOfficial(w.c, w.h, o.RoomID)
+		err = w.official.Start(ctx)
+	}
+	if err == nil && (tail || w.c.InWindowWithOverride(w.root, w.now())) {
+		_, err = w.db.Observe(o, true, w.c.Notification.TTL)
+		if err == nil {
+			w.transcripts.Observe(o)
+		}
+		w.s.LastObservation = o.At
+		w.queue.Dirty = true
+	}
+	if err == nil {
+		w.failures = 0
+		w.s.State = "healthy"
+		w.s.LastError = ""
+		return false, nil
+	}
+	w.blocked = !Retryable(err)
+	if ce := w.cleanupOfficial(); ce != nil {
+		w.s.State = "session_cleanup_failed"
+		w.s.LastError = ce.Error()
+		if reportErr := w.report(); reportErr != nil {
+			return false, reportErr
+		}
+		if pauseErr := Pause(ctx, WorkerHeartbeat); pauseErr != nil {
+			return true, nil
+		}
+		return true, nil
+	}
+	w.failures++
+	w.s.State = "retrying"
+	if w.blocked {
+		w.s.State = "blocked"
+	}
+	w.s.LastError = err.Error()
+	w.next = w.now().Add(Backoff(w.failures, 10))
+	return false, nil
+}
+
+func (w *workerLoop) drainOfficial(ctx context.Context, tail bool) {
+	err := w.official.Tick(ctx)
+	for err == nil {
+		select {
+		case o := <-w.official.Events:
+			if tail || w.c.InWindowWithOverride(w.root, w.now()) {
+				_, err = w.db.Observe(o, false, w.c.Notification.TTL)
+				if err == nil {
+					w.transcripts.Observe(o)
+				}
+				w.s.LastObservation = o.At
+				w.queue.Dirty = true
+			}
+		default:
+			goto drained
+		}
+	}
+drained:
+	if err == nil {
+		return
+	}
+	w.blocked = !Retryable(err)
+	if ce := w.cleanupOfficial(); ce != nil {
+		w.s.State = "session_cleanup_failed"
+		w.s.LastError = ce.Error()
+		return
+	}
+	w.failures++
+	w.s.State = "retrying"
+	if w.blocked {
+		w.s.State = "blocked"
+	}
+	w.s.LastError = err.Error()
+	w.next = w.now().Add(Backoff(w.failures, 10))
+}
+
+func (w *workerLoop) cleanupHistory() error {
+	if w.nextCleanup.IsZero() || w.now().Before(w.nextCleanup) {
+		return nil
+	}
+	removed, err := w.db.CleanupHistory(w.c.HistoryRetentionDays(), w.now())
+	if err != nil {
+		return err
+	}
+	w.queue.Dirty = w.queue.Dirty || removed > 0
+	w.nextCleanup, err = w.db.NextCleanupAt(w.c.HistoryRetentionDays(), w.now())
+	if err != nil {
+		return err
+	}
+	if removed > 0 {
+		Event(w.root, "history_cleaned", removed)
+	}
+	return nil
+}
+
+func (w *workerLoop) dispatchJob(ctx context.Context) error {
+	var job *Job
+	messageID := ""
+	if w.streams != nil && !w.now().Before(w.nextStream) {
+		w.nextStream = w.now().Add(5 * time.Second)
+		err := w.streams.Publish(ctx)
+		if err == nil && w.c.Platform.WorkerRole() != "detector" && w.inFlight == nil && ctx.Err() == nil {
+			job, messageID, err = w.streams.Receive(ctx)
+		}
+		if err != nil {
+			w.s.QueueError = "Redis queue unavailable; durable database recovery active"
+		} else {
+			w.s.QueueError = ""
+		}
+		if job != nil {
+			w.queue.Dirty = true
+		}
+	}
+	if job == nil && w.inFlight == nil && ctx.Err() == nil && w.c.Platform.WorkerRole() != "detector" && !w.queue.NextDue.IsZero() && !w.now().Before(w.queue.NextDue) {
+		var err error
+		job, err = w.db.Due(w.now())
+		if err != nil {
+			return err
+		}
+		w.queue.Dirty = true
+	}
+	if job == nil {
+		return nil
+	}
+	var n Notice
+	if json.Unmarshal([]byte(job.Payload), &n) != nil {
+		return fmt.Errorf("invalid durable notification payload")
+	}
+	sendCtx, cancel := context.WithTimeout(w.lifeCtx, 40*time.Second)
+	w.cancelDelivery = cancel
+	sendKey := job.Key
+	if w.distributed {
+		sendKey = w.c.Platform.SubscriptionID + ":" + job.Key
+	}
+	w.inFlight = job
+	w.s.Sending = true
+	w.s.NotificationAttempts++
+	go deliverNoticeAsync(sendCtx, w.deps.Notifier, noticeView(n, w.c, w.deps.roomAliases), noticeText(n, w.c, w.deps.roomAliases), sendKey, job, messageID, w.deliveryDone)
+	return nil
+}
+
+func (w *workerLoop) waitNext(ctx context.Context, window, tail bool) error {
+	after := w.now()
+	boundary := after.Truncate(time.Minute).Add(time.Minute)
+	queueDeadline := w.queue.NextDue
+	if w.inFlight != nil || w.c.Platform.WorkerRole() == "detector" {
+		queueDeadline = time.Time{}
+	}
+	deadline := Earliest(after.Add(WorkerHeartbeat), w.queue.NextCheck, queueDeadline, w.nextCleanup, boundary, w.nextStream)
+	if (window || tail) && !w.blocked && (w.c.Detector.Mode == "polling" || w.official == nil) {
+		deadline = Earliest(deadline, w.next)
+	}
+	var events <-chan Observation
+	var changed <-chan struct{}
+	if w.official != nil && w.s.State != "session_cleanup_failed" {
+		w.official.mu.Lock()
+		ack := w.official.lastAck
+		w.official.mu.Unlock()
+		deadline = Earliest(deadline, w.official.lastGame.Add(20*time.Second), ack.Add(45*time.Second+time.Millisecond))
+		events = w.official.Events
+		changed = w.official.Changed
+	}
+	timer := w.deps.Clock.NewTimer(max(time.Millisecond, deadline.Sub(w.now())))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case result := <-w.deliveryDone:
+		return w.finishDelivery(result)
+	case <-timer.Channel():
+	case <-changed:
+	case o := <-events:
+		if (tail || w.c.InWindowWithOverride(w.root, w.now())) && ctx.Err() == nil {
+			if _, err := w.db.Observe(o, false, w.c.Notification.TTL); err != nil {
+				return err
+			}
+			w.transcripts.Observe(o)
+			w.s.LastObservation = o.At
+			w.queue.Dirty = true
+		}
+	}
+	return nil
+}
+
+func (w *workerLoop) step(ctx context.Context) error {
+	select {
+	case result := <-w.deliveryDone:
+		if err := w.finishDelivery(result); err != nil {
+			return err
+		}
+	default:
+	}
+	if changed, err := w.updateCadence(); err != nil {
+		return err
+	} else if changed {
+		w.next = w.now().Add(PollDelay(w.currentInterval))
+	}
+	now := w.now()
+	window, tail, err := w.evaluateWindow(now)
+	if err != nil {
+		return err
+	}
+	if !window && !tail {
+		skip, err := w.handleOutsideWindow(ctx)
+		if skip || err != nil {
+			return err
+		}
+	} else {
+		w.enterWindow(tail)
+		if w.c.Detector.Mode == "polling" {
+			if err := w.pollOnce(ctx, now, tail); err != nil {
+				return err
+			}
+		} else {
+			skip, err := w.stepOfficial(ctx, now, tail)
+			if skip || err != nil {
+				return err
+			}
+		}
+	}
+	if err := w.cleanupHistory(); err != nil {
+		return err
+	}
+	if err := w.queue.Refresh(w.now()); err != nil {
+		return err
+	}
+	if err := w.dispatchJob(ctx); err != nil {
+		return err
+	}
+	w.s.NextPoll = 0
+	if !w.next.IsZero() {
+		w.s.NextPoll = w.next.UnixMilli()
+	}
+	if err := w.queue.Refresh(w.now()); err != nil {
+		return err
+	}
+	if err := w.report(); err != nil {
+		return err
+	}
+	return w.waitNext(ctx, window, tail)
+}
+
+func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, deps Dependencies) (runErr error) {
+	deps = resolveDependencies(c, h, deps)
 	lifeCtx, cancelLife := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelLife()
 	defer func() {
@@ -106,540 +695,93 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 			runErr = fmt.Errorf("worker panicked")
 		}
 	}()
-	if e := c.Platform.Validate(c); e != nil {
-		return e
+	if err := c.Platform.Validate(c); err != nil {
+		return err
 	}
-	if e := c.Credentials(); e != nil {
-		return e
+	if err := c.Credentials(); err != nil {
+		return err
 	}
-	release, e := Lock(root, "instance")
-	if e != nil {
-		return e
+	release, err := Lock(root, "instance")
+	if err != nil {
+		return err
 	}
 	defer release()
-	db, e := deps.OpenRepository(lifeCtx, root, c)
-	if e != nil {
-		return e
+	db, err := deps.OpenRepository(lifeCtx, root, c)
+	if err != nil {
+		return err
 	}
 	defer resource.Close(db)
 	db = endAwareRepository{Repository: db, enabled: c.LiveEndEnabled(), staleAfterMs: staleOfflineGap(c).Milliseconds()}
-	// Only explicit Redis mode uses a cross-process observation cache. Default
-	// memory mode preserves fresh upstream polling and its existing timing.
 	if c.Platform.CacheMode() == "redis" && c.Platform.WorkerRole() != "sender" {
 		cache, cacheErr := deps.OpenCache(c)
 		if cacheErr != nil {
 			return cacheErr
 		}
 		defer resource.Close(cache)
-		deps.Detector = cachedDetector{Detector: deps.Detector, cache: cache, now: nowTime}
+		deps.Detector = cachedDetector{Detector: deps.Detector, cache: cache, now: deps.Clock.Now}
 	}
 	deps.Detector = observedDetector{deps.Detector, deps.Observer}
 	host, err := os.Hostname()
 	if err != nil {
 		return err
 	}
-	s := Status{PID: os.Getpid(), Host: host, Instance: ID(), Running: true, Started: nowTime().UnixMilli(), Mode: c.Detector.Mode, PollingInterval: c.PollingSeconds(), Notification: c.Notification.Mode, State: "starting"}
-
-	s.Storage, s.WorkerRole, s.QueueMode = c.Platform.StorageMode(), c.Platform.WorkerRole(), c.Platform.QueueMode()
-	leader, distributed := db.(Leadership)
 	var streams TaskQueue
 	if c.Platform.QueueMode() == "redis_streams" {
-		streams, e = deps.OpenQueue(c, db)
-		if e != nil {
-			return e
+		streams, err = deps.OpenQueue(c, db)
+		if err != nil {
+			return err
 		}
 		defer resource.Close(streams)
 	}
-	var nextStream time.Time
-	s.ResourceSafetyVersion = 1
-	s.RetentionDays = c.HistoryRetentionDays()
-	nextCleanup, e := db.NextCleanupAt(c.HistoryRetentionDays(), nowTime())
-	if e != nil {
-		return e
+	nextCleanup, err := db.NextCleanupAt(c.HistoryRetentionDays(), deps.Clock.Now())
+	if err != nil {
+		return err
 	}
-	s.AdaptiveVersion = 1
-	s.EffectiveInterval = c.PollingSeconds()
-	s.NotifiedLiveInterval = c.NotifiedLiveSeconds()
-	s.PollingPhase = "awaiting_start"
-	if c.Detector.Mode == "official" {
-		s.PollingPhase = "official"
+	leader, distributed := db.(Leadership)
+	w := &workerLoop{
+		root:            root,
+		c:               c,
+		h:               h,
+		deps:            deps,
+		lifeCtx:         lifeCtx,
+		db:              db,
+		leader:          leader,
+		distributed:     distributed,
+		streams:         streams,
+		queue:           QueueSchedule{Store: db, Dirty: true},
+		writer:          newStatusReporter(filepath.Join(root, "var/status.json")),
+		s:               initialStatus(c, host, deps.Clock.Now()),
+		deliveryDone:    make(chan deliveryResult, 1),
+		nextCleanup:     nextCleanup,
+		currentInterval: c.PollingSeconds(),
+		catchup:         true,
 	}
-	s.OptimizationVersion = 1
-	s.HeartbeatSeconds = int(WorkerHeartbeat / time.Second)
-	queue := QueueSchedule{Store: db, Dirty: true}
-	if e = queue.Refresh(nowTime()); e != nil {
-		return e
-	}
-	writer := newStatusReporter(filepath.Join(root, "var/status.json"))
-	report := func() error {
-		s.Pending = queue.Counts
-		s.OldestPending = queue.OldestPending
-		s.QueueRefreshes = queue.Refreshes
-		s.Progress = nowTime().UnixMilli()
-		s.Updated = s.Progress
-		deps.Observer.Report(s)
-		return writer.Report(s, nowTime(), false)
+	if err := w.queue.Refresh(w.now()); err != nil {
+		return err
 	}
 	defer func() {
-		s.Running = false
-		s.State = "stopped"
-		deps.Observer.Report(s)
-		if err := writer.Close(s, nowTime()); runErr == nil {
+		w.s.Running = false
+		w.s.State = "stopped"
+		w.deps.Observer.Report(w.s)
+		if err := w.writer.Close(w.s, w.now()); runErr == nil {
 			runErr = err
 		}
 	}()
-	notify := deps.Notifier
-	deliveryDone := make(chan deliveryResult, 1)
-	var inFlight *Job
-	var cancelDelivery context.CancelFunc
-	finishDelivery := func(result deliveryResult) error {
-		inFlight = nil
-		if cancelDelivery != nil {
-			cancelDelivery()
-		}
-		s.Sending = false
-		queue.Dirty = true
-		if result.err == nil {
-			if err := db.Sent(result.job.Key); err != nil {
-				return err
-			}
-			s.LastSent = nowTime().UnixMilli()
-			s.NotificationError = ""
-			s.NotificationState = "healthy"
-			s.NotificationFailures = 0
-			Event(root, "notice_sent", map[string]any{"key": result.job.Key, "sent_at": s.LastSent})
-		} else {
-			if err := db.Failed(result.job, result.err, nowTime()); err != nil {
-				return err
-			}
-			s.NotificationError = result.err.Error()
-			s.NotificationState = "blocked"
-			if Retryable(result.err) {
-				s.NotificationState = "retrying"
-			}
-			s.NotificationFailures++
-			Event(root, "notification_error", s.NotificationError)
-		}
-		if result.messageID != "" && streams != nil {
-			if err := streams.Ack(lifeCtx, result.messageID); err != nil {
-				s.QueueError = "Redis acknowledgement unavailable; task state is durable"
-			}
-		}
-		return nil
-	}
 	defer func() {
-		if inFlight != nil {
-			var result deliveryResult
-			select {
-			case result = <-deliveryDone:
-			case <-time.After(42 * time.Second):
-				cancelDelivery()
-				runErr = fmt.Errorf("notification drain timed out")
-				return
-			}
-			if err := finishDelivery(result); runErr == nil {
-				runErr = err
-			}
-			if err := queue.Refresh(nowTime()); runErr == nil {
-				runErr = err
-			}
-			s.Pending = queue.Counts
-			s.OldestPending = queue.OldestPending
+		if err := w.drainDelivery(); runErr == nil {
+			runErr = err
 		}
 	}()
-	s.NotificationState = "healthy"
-	if err := report(); err != nil {
+	if err := w.report(); err != nil {
 		return err
 	}
-	transcripts := startTranscriptDispatcher(lifeCtx, c, deps.Transcript)
-	defer transcripts.Close()
-	var next time.Time
-	var currentRoomID int64
-	currentInterval := c.PollingSeconds()
-	updateCadence := func() (bool, error) {
-		if c.Detector.Mode != "polling" || currentRoomID == 0 || !c.InWindowWithOverride(root, nowTime()) {
-			return false, nil
-		}
-		phase, err := db.PollingPhase(currentRoomID)
-		if err != nil {
-			return false, err
-		}
-		interval := c.PollingSeconds()
-		if phase == "notified_live" {
-			interval = c.NotifiedLiveSeconds()
-		}
-		changed := interval != currentInterval
-		currentInterval = interval
-		s.PollingPhase, s.EffectiveInterval = phase, interval
-		return changed, nil
-	}
-	failures := 0
-	wasWindow := false
-	tailing := false
-	catchup := true
-	blocked := false
-	var official *Official
-	cleanup := func() error {
-		if official == nil {
-			return nil
-		}
-		cc, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer cancel()
-		if err := official.Stop(cc); err != nil {
-			return err
-		}
-		official = nil
-		return nil
-	}
-	defer func() { runErr = errors.Join(runErr, cleanup()) }()
+	w.transcripts = startTranscriptDispatcher(lifeCtx, c, deps.Transcript)
+	defer w.transcripts.Close()
+	defer func() { runErr = errors.Join(runErr, w.cleanupOfficial()) }()
 	for ctx.Err() == nil {
-		select {
-		case result := <-deliveryDone:
-			if err := finishDelivery(result); err != nil {
-				return err
-			}
-		default:
-		}
-		if changed, err := updateCadence(); err != nil {
+		if err := w.step(ctx); err != nil {
 			return err
-		} else if changed {
-			next = nowTime().Add(PollDelay(currentInterval))
 		}
-		now := nowTime()
-		window := c.InWindowWithOverride(root, now) && c.Platform.WorkerRole() != "sender"
-		if distributed && c.Platform.WorkerRole() != "sender" {
-			s.Leadership, e = leader.Leadership()
-			if e != nil {
-				return fmt.Errorf("scheduling leadership unavailable")
-			}
-			window = window && s.Leadership
-		}
-		s.InWindow = window
-		// Cross-window tail: a room tracked as live keeps being polled at the
-		// low notified-live cadence after the window closes, until it goes offline
-		// or the safety cap (CrossWindowTailCap after start) is reached.
-		tail := false
-		if !window && c.Platform.WorkerRole() != "sender" && (!distributed || s.Leadership) {
-			if tail, _, e = crossWindowTail(db, now); e != nil {
-				return e
-			}
-		}
-		s.CrossWindowTail = tail
-		ov := temporaryOverrideState(root, now)
-		s.TemporaryOverrideActive, s.TemporaryOverrideUntil, s.TemporaryOverrideReason = ov.Active, "", ""
-		if ov.Present {
-			s.TemporaryOverrideUntil = ov.Until
-		}
-		if ov.Active {
-			s.TemporaryOverrideReason = ov.Reason
-		}
-		if !window && !tail {
-			if e = cleanup(); e != nil {
-				s.State = "session_cleanup_failed"
-				s.LastError = e.Error()
-				if e = report(); e != nil {
-					return e
-				}
-				if err := Pause(ctx, WorkerHeartbeat); err != nil {
-					return nil
-				}
-				continue
-			}
-			s.State = "outside_window"
-			if distributed && !s.Leadership && c.Platform.WorkerRole() != "sender" {
-				s.State = "standby"
-			}
-			if c.Platform.WorkerRole() == "sender" {
-				s.State = "healthy"
-			}
-			s.PollingPhase = "outside_window"
-			wasWindow = false
-			tailing = false
-			catchup = true
-			next = time.Time{}
-			// Pending notices (e.g. a live-end detected after midnight) are still
-			// delivered below; only polling stops outside the window.
-		} else {
-			if tail {
-				if !tailing {
-					next = time.Time{}
-				}
-				tailing = true
-				if c.Detector.Mode == "polling" {
-					currentInterval = c.NotifiedLiveSeconds()
-					s.PollingPhase = "cross_window_tail"
-					s.EffectiveInterval = currentInterval
-					s.State = "healthy"
-				}
-			} else if !wasWindow {
-				catchup = true
-				next = time.Time{}
-				if c.Detector.Mode == "polling" {
-					currentInterval = c.PollingSeconds()
-					s.PollingPhase = "awaiting_start"
-					s.EffectiveInterval = currentInterval
-				}
-			}
-			// While tailing outside the window, remember that the window is closed so
-			// the next window opening re-initialises the normal polling cadence.
-			wasWindow = !tail
-			if c.Detector.Mode == "polling" {
-				if !blocked && !now.Before(next) {
-					o, err := deps.Detector.Probe(ctx, c)
-					if err != nil {
-						failures++
-						blocked = !Retryable(err)
-						s.State = "retrying"
-						if blocked {
-							s.State = "blocked"
-						}
-						s.LastError = err.Error()
-						next = nowTime().Add(RetryDelay(err, failures, currentInterval))
-						Event(root, "detector_error", s.LastError)
-					} else {
-						if ctx.Err() == nil && (tail || c.InWindowWithOverride(root, nowTime())) {
-							var added bool
-							record := true
-							if tail && !c.InWindowWithOverride(root, nowTime()) {
-								o, record, err = tailObservation(db, o)
-								if err != nil {
-									return err
-								}
-							}
-							if record {
-								added, err = db.Observe(o, catchup, c.Notification.TTL)
-							}
-							if err != nil {
-								return err
-							}
-							if record {
-								transcripts.Observe(o)
-							}
-							catchup = false
-							s.LastObservation = o.At
-							queue.Dirty = queue.Dirty || added
-							currentRoomID = o.RoomID
-							if _, e = updateCadence(); e != nil {
-								return e
-							}
-						}
-						failures = 0
-						s.State = "healthy"
-						s.LastError = ""
-						next = nowTime().Add(PollDelay(currentInterval))
-						if tail {
-							next = nowTime().Add(PollDelay(c.NotifiedLiveSeconds()))
-						}
-					}
-				}
-			} else {
-				if s.State == "session_cleanup_failed" && official != nil {
-					if ce := cleanup(); ce != nil {
-						s.LastError = ce.Error()
-						if e = report(); e != nil {
-							return e
-						}
-						if e = Pause(ctx, WorkerHeartbeat); e != nil {
-							break
-						}
-						continue
-					}
-					s.State = "retrying"
-					if blocked {
-						s.State = "blocked"
-					}
-					next = nowTime().Add(Backoff(failures+1, 10))
-				}
-				if !blocked && official == nil && !now.Before(next) {
-					o, err := deps.Detector.Probe(ctx, c)
-					if err == nil {
-						official = NewOfficial(c, h, o.RoomID)
-						err = official.Start(ctx)
-					}
-					if err == nil && (tail || c.InWindowWithOverride(root, nowTime())) {
-						_, err = db.Observe(o, true, c.Notification.TTL)
-						if err == nil {
-							transcripts.Observe(o)
-						}
-						s.LastObservation = o.At
-						queue.Dirty = true
-					}
-					if err != nil {
-						blocked = !Retryable(err)
-						if ce := cleanup(); ce != nil {
-							s.State = "session_cleanup_failed"
-							s.LastError = ce.Error()
-							if e = report(); e != nil {
-								return e
-							}
-							if err := Pause(ctx, WorkerHeartbeat); err != nil {
-								return nil
-							}
-							continue
-						}
-						failures++
-						blocked = !Retryable(err)
-						s.State = "retrying"
-						if blocked {
-							s.State = "blocked"
-						}
-						s.LastError = err.Error()
-						next = nowTime().Add(Backoff(failures, 10))
-					} else {
-						failures = 0
-						s.State = "healthy"
-						s.LastError = ""
-					}
-				}
-				if official != nil {
-					err := official.Tick(ctx)
-					for err == nil {
-						select {
-						case o := <-official.Events:
-							if tail || c.InWindowWithOverride(root, nowTime()) {
-								_, err = db.Observe(o, false, c.Notification.TTL)
-								if err == nil {
-									transcripts.Observe(o)
-								}
-								s.LastObservation = o.At
-								queue.Dirty = true
-							}
-						default:
-							goto drained
-						}
-					}
-				drained:
-					if err != nil {
-						blocked = !Retryable(err)
-						if ce := cleanup(); ce != nil {
-							s.State = "session_cleanup_failed"
-							s.LastError = ce.Error()
-						} else {
-							failures++
-							blocked = !Retryable(err)
-							s.State = "retrying"
-							if blocked {
-								s.State = "blocked"
-							}
-							s.LastError = err.Error()
-							next = nowTime().Add(Backoff(failures, 10))
-						}
-					}
-				}
-			}
-		}
-		if !nextCleanup.IsZero() && !nowTime().Before(nextCleanup) {
-			removed, err := db.CleanupHistory(c.HistoryRetentionDays(), nowTime())
-			if err != nil {
-				return err
-			}
-			queue.Dirty = queue.Dirty || removed > 0
-			nextCleanup, e = db.NextCleanupAt(c.HistoryRetentionDays(), nowTime())
-			if e != nil {
-				return e
-			}
-			if removed > 0 {
-				Event(root, "history_cleaned", removed)
-			}
-		}
-		if e = queue.Refresh(nowTime()); e != nil {
-			return e
-		}
-		var job *Job
-		messageID := ""
-		if streams != nil && !nowTime().Before(nextStream) {
-			nextStream = nowTime().Add(5 * time.Second)
-			err := streams.Publish(ctx)
-			if err == nil && c.Platform.WorkerRole() != "detector" && inFlight == nil && ctx.Err() == nil {
-				job, messageID, err = streams.Receive(ctx)
-			}
-			if err != nil {
-				s.QueueError = "Redis queue unavailable; durable database recovery active"
-			} else {
-				s.QueueError = ""
-			}
-			if job != nil {
-				queue.Dirty = true
-			}
-		}
-		if job == nil && inFlight == nil && ctx.Err() == nil && c.Platform.WorkerRole() != "detector" && !queue.NextDue.IsZero() && !nowTime().Before(queue.NextDue) {
-			job, e = db.Due(nowTime())
-			if e != nil {
-				return e
-			}
-			queue.Dirty = true
-		}
-		if job != nil {
-			var n Notice
-			if json.Unmarshal([]byte(job.Payload), &n) != nil {
-				return fmt.Errorf("invalid durable notification payload")
-			}
-			sendCtx, cancel := context.WithTimeout(lifeCtx, 40*time.Second)
-			cancelDelivery = cancel
-			sendKey := job.Key
-			if distributed {
-				sendKey = c.Platform.SubscriptionID + ":" + job.Key
-			}
-			inFlight = job
-			s.Sending = true
-			s.NotificationAttempts++
-			go deliverNoticeAsync(sendCtx, notify, noticeView(n, c, deps.roomAliases), noticeText(n, c, deps.roomAliases), sendKey, job, messageID, deliveryDone)
-		}
-		s.NextPoll = 0
-		if !next.IsZero() {
-			s.NextPoll = next.UnixMilli()
-		}
-		if e = queue.Refresh(nowTime()); e != nil {
-			return e
-		}
-		if e = report(); e != nil {
-			return e
-		}
-		after := nowTime()
-		boundary := after.Truncate(time.Minute).Add(time.Minute)
-		queueDeadline := queue.NextDue
-		if inFlight != nil {
-			queueDeadline = time.Time{}
-		}
-		if c.Platform.WorkerRole() == "detector" {
-			queueDeadline = time.Time{}
-		}
-		deadline := Earliest(after.Add(WorkerHeartbeat), queue.NextCheck, queueDeadline, nextCleanup, boundary, nextStream)
-		if (window || tail) && !blocked && (c.Detector.Mode == "polling" || official == nil) {
-			deadline = Earliest(deadline, next)
-		}
-		var events <-chan Observation
-		var changed <-chan struct{}
-		if official != nil && s.State != "session_cleanup_failed" {
-			official.mu.Lock()
-			ack := official.lastAck
-			official.mu.Unlock()
-			deadline = Earliest(deadline, official.lastGame.Add(20*time.Second), ack.Add(45*time.Second+time.Millisecond))
-			events = official.Events
-			changed = official.Changed
-		}
-		timer := deps.Clock.NewTimer(max(time.Millisecond, deadline.Sub(nowTime())))
-		select {
-		case <-ctx.Done():
-		case result := <-deliveryDone:
-			if err := finishDelivery(result); err != nil {
-				timer.Stop()
-				return err
-			}
-		case <-timer.Channel():
-		case <-changed:
-		case o := <-events:
-			if (tail || c.InWindowWithOverride(root, nowTime())) && ctx.Err() == nil {
-				if _, e = db.Observe(o, false, c.Notification.TTL); e != nil {
-					timer.Stop()
-					return e
-				}
-				transcripts.Observe(o)
-				s.LastObservation = o.At
-				queue.Dirty = true
-			}
-		}
-		timer.Stop()
 	}
 	return nil
 }

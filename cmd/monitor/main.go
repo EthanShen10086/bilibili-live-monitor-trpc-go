@@ -12,6 +12,7 @@ import (
 )
 
 func main() {
+	monitor.ConfigureMemoryLimit()
 	slog.SetDefault(monitor.NewLogger(os.Stderr))
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

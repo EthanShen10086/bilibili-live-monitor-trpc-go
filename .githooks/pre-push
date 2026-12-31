@@ -127,6 +127,19 @@ if ! CGO_ENABLED=0 go test -count=1 ./...; then
   status=1
 fi
 
+lint_bin=""
+if [ -x .cache/tools/golangci-lint ]; then
+  lint_bin=.cache/tools/golangci-lint
+elif command -v golangci-lint >/dev/null 2>&1; then
+  lint_bin=$(command -v golangci-lint)
+fi
+if [ -n "$lint_bin" ]; then
+  if ! "$lint_bin" run; then
+    echo "[pre-push] golangci-lint 失败" >&2
+    status=1
+  fi
+fi
+
 if [ $status -ne 0 ]; then
   echo "[pre-push] 检查未通过，推送已阻止" >&2
 fi

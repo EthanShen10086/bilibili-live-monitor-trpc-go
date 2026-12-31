@@ -98,6 +98,8 @@ func ParseRoom(b []byte, requested int64, at time.Time) (Observation, error) {
 }
 
 func (h *HTTP) Probe(ctx context.Context, c Config) (Observation, error) {
+	const endpoint = "room_get_info"
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.Detector.Polling.Timeout)*time.Second)
 	defer cancel()
 	var raw json.RawMessage
@@ -107,13 +109,23 @@ func (h *HTTP) Probe(ctx context.Context, c Config) (Observation, error) {
 		if errors.As(e, &r) {
 			r.Retry = true
 		}
+		h.recordBiliResult(endpoint, e, time.Since(start))
 		return Observation{}, e
 	}
 	o, err := ParseRoom(raw, c.Subscription.RoomID, time.Now())
+	h.recordBiliResult(endpoint, err, time.Since(start))
 	if err == nil && o.DisplayName == "" && o.UID > 0 {
 		o.DisplayName = h.anchorName(ctx, o.UID)
 	}
 	return o, err
+}
+
+func (h *HTTP) recordBiliResult(endpoint string, err error, dur time.Duration) {
+	outcome, riskCode := classifyBiliOutcome(err)
+	recordBiliAPI(h.observer, endpoint, outcome, dur)
+	if riskCode != "" {
+		recordBiliRisk(h.observer, endpoint, riskCode)
+	}
 }
 
 // anchorName resolves the streamer nickname once per uid and caches it.
@@ -124,6 +136,8 @@ func (h *HTTP) anchorName(ctx context.Context, uid int64) string {
 			return name
 		}
 	}
+	const endpoint = "anchor_info"
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var r struct {
@@ -134,7 +148,16 @@ func (h *HTTP) anchorName(ctx context.Context, uid int64) string {
 			} `json:"info"`
 		} `json:"data"`
 	}
-	if err := h.JSON(ctx, "GET", fmt.Sprintf("https://api.live.bilibili.com/live_user/v1/Master/info?uid=%d", uid), nil, nil, &r); err != nil || r.Code == nil || *r.Code != 0 {
+	err := h.JSON(ctx, "GET", fmt.Sprintf("https://api.live.bilibili.com/live_user/v1/Master/info?uid=%d", uid), nil, nil, &r)
+	if err == nil {
+		if r.Code == nil {
+			err = &RemoteError{"Bilibili", "schema_changed", true}
+		} else if *r.Code != 0 {
+			err = &RemoteError{"Bilibili", strconv.Itoa(*r.Code), true}
+		}
+	}
+	h.recordBiliResult(endpoint, err, time.Since(start))
+	if err != nil {
 		return ""
 	}
 	name := strings.TrimSpace(r.Data.Info.Uname)

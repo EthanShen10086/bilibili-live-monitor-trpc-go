@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### 可观测黄金指标、B 站风控/OOM 监控、日志轮转与质量门禁
+- 新增黄金业务、B 站安全风控与性能/OOM Prometheus 指标（`:19029/metrics`）：
+  - `live_monitor_pending_jobs`（待发通知队列深度）
+  - `live_monitor_publish_to_push_seconds{event}`（开播/下播/补发端到端推送延迟直方图）
+  - `live_monitor_poll_duration_seconds`（完整轮询周期耗时直方图）
+  - `live_monitor_bili_api_requests_total{endpoint,outcome}` 与 `live_monitor_bili_api_duration_seconds{endpoint}`
+  - `live_monitor_bili_risk_events_total{endpoint,code}`（显式追踪 HTTP `412`/`403`/`429` 及 B 站风控码 `-352`/`-401`/`-412`/`-509`/`-799`）与 `live_monitor_bili_risk_backoff_seconds`
+  - `live_monitor_feishu_requests_total{outcome}` 与 `live_monitor_feishu_duration_seconds`
+  - `live_monitor_process_rss_bytes`（macOS/Linux 可靠常驻内存采集）与 `live_monitor_process_start_time_seconds`（异常重启/OOM 检测）
+- `cmd/monitor` 启动时自动设置默认软内存上限 `512 MiB`（`debug.SetMemoryLimit`，若已显式配置 `GOMEMLIMIT` 则尊重环境变量）。
+- 日志轮转升级为线程安全的大小/天数双重治理（单文件上限 `10 MB`、保留 `5` 份备份、自动清理超过 `14` 天历史归档），覆盖 `var/events.log`、`var/error.log` 与 `var/service.log`。
+- 新增故障注入与重启恢复回归测试（`internal/observability/fault_injection_test.go`），覆盖 B 站 `412`/`-352`/`429`/超时退避与指标上报、飞书 `503`/超时重试零丢零重，以及进程重启重开 SQLite 零漏推零重复。
+- 硬化代码质量门禁：`.golangci.yml` 启用 `gocyclo`（上限 `30`）并拆分重构 `RunWithDependencies`、`CLI`、`Config.Validate`、`Store.Observe`、`PostgresStore.Observe` 与 `eventplatform.Run`；`.githooks/pre-commit` 增加 `gitleaks` 暂存区扫描，`.githooks/pre-push` 增加 `golangci-lint run`，CI 增加 `GOOS=darwin GOARCH=arm64 go build ./...` 全包编译检查。
+
 ### 轮询请求浏览器 User-Agent 与有界抖动
 - `HTTP.JSON` 默认携带桌面 Chrome `User-Agent` 请求头（仍允许调用方显式覆盖），替代 Go 默认 UA，降低 B 站轮询风控特征。
 - 新增 `PollDelay` 为正常轮询与跨窗口尾随轮询增加有界正向抖动（`0 ~ min(3s, 5% 间隔)`），避免多房间在同一毫秒并发请求且不早于配置间隔触发。
