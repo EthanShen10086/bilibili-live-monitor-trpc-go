@@ -93,6 +93,19 @@ fi
 # shellcheck disable=SC2046
 secret_guard index $(printf '%s\n' "$files") || status=1
 
+gitleaks_bin=""
+if [ -x .cache/tools/gitleaks ]; then
+  gitleaks_bin=.cache/tools/gitleaks
+elif command -v gitleaks >/dev/null 2>&1; then
+  gitleaks_bin=$(command -v gitleaks)
+fi
+if [ -n "$gitleaks_bin" ]; then
+  if ! "$gitleaks_bin" protect --staged --no-banner --redact; then
+    echo "[pre-commit] gitleaks 检测到疑似密钥泄露" >&2
+    status=1
+  fi
+fi
+
 if [ -f go.mod ]; then
   if ! CGO_ENABLED=0 go vet ./...; then
     echo "[pre-commit] go vet 失败" >&2

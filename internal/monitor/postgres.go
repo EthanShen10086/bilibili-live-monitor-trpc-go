@@ -130,74 +130,36 @@ func (s *PostgresStore) Observe(o Observation, catchup bool, ttl int) (bool, err
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	missing := errors.Is(err, sql.ErrNoRows)
-	k, actual := "", o.Start
-	if o.Live {
-		if o.Start != "" {
-			k = fmtRoom(o.RoomID) + ":start:" + o.Start
-		} else if live == 1 {
-			k = key.String
-		} else {
-			k = fmtRoom(o.RoomID) + ":local:" + ID()
-		}
-		if live == 1 && key.Valid && (o.Start == "" || !start.Valid || start.String == o.Start) {
-			k = key.String
-		}
-		if actual == "" && live == 1 {
-			actual = start.String
-		}
-	} else {
-		actual = ""
-	}
-	l := 0
-	if o.Live {
-		l = 1
-	}
-	changed := missing || live != l || start.String != actual || key.String != k
-	sameLiveSession := o.Live && live == 1 && key.Valid && key.String == k
-	nextLastLive := lastLive
-	if o.Live && (!sameLiveSession || !lastLive.Valid || o.At-lastLive.Int64 >= lastLivePersistStepMs) {
-		nextLastLive = sql.NullInt64{Int64: o.At, Valid: o.At > 0}
-	}
+	state := resolveObservationState(o, live, start, key, lastLive)
+	changed := errors.Is(err, sql.ErrNoRows) || live != state.liveInt || start.String != state.actualStart || key.String != state.key
 	if changed {
 		_, err = tx.ExecContext(cc, `INSERT INTO lm_observations(scope,room,live,start,key,last_live_at) VALUES($1,$2,$3,$4,$5,$6)
- ON CONFLICT(scope,room) DO UPDATE SET live=excluded.live,start=excluded.start,key=excluded.key,last_live_at=excluded.last_live_at`, s.Scope, o.RoomID, l, nullable(actual), nullable(k), nullableInt(nextLastLive))
+ ON CONFLICT(scope,room) DO UPDATE SET live=excluded.live,start=excluded.start,key=excluded.key,last_live_at=excluded.last_live_at`, s.Scope, o.RoomID, state.liveInt, nullable(state.actualStart), nullable(state.key), nullableInt(state.nextLastLive))
 		if err != nil {
 			return false, err
 		}
-	} else if o.Live && nextLastLive != lastLive {
-		if _, err = tx.ExecContext(cc, "UPDATE lm_observations SET last_live_at=$1 WHERE scope=$2 AND room=$3", nullableInt(nextLastLive), s.Scope, o.RoomID); err != nil {
+	} else if o.Live && state.nextLastLive != lastLive {
+		if _, err = tx.ExecContext(cc, "UPDATE lm_observations SET last_live_at=$1 WHERE scope=$2 AND room=$3", nullableInt(state.nextLastLive), s.Scope, o.RoomID); err != nil {
 			return false, err
 		}
 	}
 	added := false
 	if endKey, endPayload, ok := liveEndJob(o, live, key, start, lastLive, catchup); ok {
 		r, e := tx.ExecContext(cc, "INSERT INTO lm_jobs(scope,key,payload,next,expires) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", s.Scope, endKey, endPayload, o.At, o.At+int64(ttl)*60000)
-		if e != nil {
-			return false, e
-		}
-		n, err := r.RowsAffected()
-		if err != nil {
+		if added, err = insertJobAffected(r, e); err != nil {
 			return false, err
 		}
-		added = n > 0
 	}
-	sameSession := o.Live && live == 1 && key.Valid && key.String == k
-	if k != "" && !sameSession {
-		o.Start = actual
-		b, err := json.Marshal(Notice{Observation: o, Key: k, Catchup: catchup})
+	if state.key != "" && !state.sameSession {
+		o.Start = state.actualStart
+		b, err := json.Marshal(Notice{Observation: o, Key: state.key, Catchup: catchup})
 		if err != nil {
 			return false, err
 		}
-		r, e := tx.ExecContext(cc, "INSERT INTO lm_jobs(scope,key,payload,next,expires) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", s.Scope, k, string(b), o.At, o.At+int64(ttl)*60000)
-		if e != nil {
-			return false, e
-		}
-		n, err := r.RowsAffected()
-		if err != nil {
+		r, e := tx.ExecContext(cc, "INSERT INTO lm_jobs(scope,key,payload,next,expires) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", s.Scope, state.key, string(b), o.At, o.At+int64(ttl)*60000)
+		if added, err = insertJobAffected(r, e); err != nil {
 			return false, err
 		}
-		added = n > 0
 	}
 	if changed || added {
 		if err = s.bump(cc, tx); err != nil {

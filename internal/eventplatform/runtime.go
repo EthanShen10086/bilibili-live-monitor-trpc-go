@@ -78,116 +78,129 @@ func Run(ctx context.Context, c Config, role, configPath string) error {
 		return serve(ctx, configPath, handler.Handler())
 	}
 	return runWorker(ctx, configPath, db, telemetry, events, notifications, c.RetentionDays, func(ctx context.Context) error {
-		if role == "detector" {
-			return tick(ctx, time.Second, func(ctx context.Context) error {
-				rooms, e := events.DueRooms(ctx)
-				if e != nil {
-					return e
-				}
-				for _, room := range rooms {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					if e = detect(ctx, room, owner, detector, control, events, notifications); e != nil {
-						slog.WarnContext(ctx, "room_probe_failed", "room_id", room, "error_type", typeName(e))
-					}
-				}
-				return nil
-			})
-		}
-		if role == "sender" {
-			sender := channels.Sender{HTTP: h, AllowedSMTPHosts: c.SMTPHosts}
-			return tick(ctx, time.Second, func(ctx context.Context) error {
-				job, e := notifications.Claim(ctx, owner)
-				if e != nil || job == nil {
-					return e
-				}
-				parent := propagation.TraceContext{}.Extract(context.WithoutCancel(ctx), propagation.MapCarrier{"traceparent": job.TraceParent, "tracestate": job.TraceState})
-				deliveryCtx, span := otel.Tracer("event-platform").Start(parent, "sender.deliver")
-				defer span.End()
-				deliveryCtx, end := context.WithTimeout(deliveryCtx, 30*time.Second)
-				defer end()
-				target, e := control.ResolveTarget(deliveryCtx, job.TenantID, job.TargetID)
-				if e == nil {
-					e = sender.Send(deliveryCtx, target, job.Text, job.ID)
-				}
-				finishCtx, end := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer end()
-				slog.InfoContext(deliveryCtx, "notification_attempt", "task_id", job.ID, "event_id", job.EventID, "result", typeName(e), "trace_id", span.SpanContext().TraceID().String(), "span_id", span.SpanContext().SpanID().String())
-				return notifications.Finish(finishCtx, *job, e)
-			})
-		}
-		if role != "relay" && role != "router" && role != "analytics" {
+		switch role {
+		case "detector":
+			return runDetectorRole(ctx, owner, detector, control, events, notifications)
+		case "sender":
+			return runSenderRole(ctx, c, h, owner, control, notifications)
+		case "relay", "router", "analytics":
+			return runKafkaRole(ctx, initCtx, c, role, control, events, notifications, projections)
+		default:
 			return errors.New("role must be migrate|api|detector|relay|router|sender|analytics")
 		}
-		kafkaConfig := c.Kafka
-		if role == "router" {
-			kafkaConfig.Group = "live-notifications-v1"
-		}
-		if role == "analytics" {
-			kafkaConfig.Group = "live-analytics-v1"
-		}
-		client, e := bus.Open(initCtx, kafkaConfig)
+	})
+}
+
+func runDetectorRole(ctx context.Context, owner string, detector monitor.Detector, control store.Control, events store.Events, notifications store.Notifications) error {
+	return tick(ctx, time.Second, func(ctx context.Context) error {
+		rooms, e := events.DueRooms(ctx)
 		if e != nil {
 			return e
 		}
-		defer resource.Close(client)
-		if role == "relay" {
-			return tick(ctx, time.Second, func(ctx context.Context) error { return events.PublishBatch(ctx, client.Publish) })
+		for _, room := range rooms {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if e = detect(ctx, room, owner, detector, control, events, notifications); e != nil {
+				slog.WarnContext(ctx, "room_probe_failed", "room_id", room, "error_type", typeName(e))
+			}
 		}
-		workerCtx, stop := context.WithCancel(ctx)
-		defer stop()
-		background := make(chan error, 1)
-		go func() {
-			background <- tick(workerCtx, 5*time.Second, func(ctx context.Context) error {
-				if role == "analytics" {
-					return projections.RebuildNext(ctx)
-				}
-				snapshots, e := events.LiveSnapshots(ctx)
-				if e != nil {
-					return e
-				}
-				for _, event := range snapshots {
-					routed, err := events.Routed(ctx, event.ID)
-					if err != nil {
-						return err
-					}
-					if !routed {
-						continue
-					}
-					if time.Since(event.Time) > 2*time.Hour {
-						continue
-					}
-					subs, e := control.RoomSubscriptions(ctx, event.Data.RequestedRoom)
-					if e != nil {
-						return e
-					}
-					if e = notifications.Route(ctx, event, subs, true); e != nil {
-						return e
-					}
-				}
-				return nil
-			})
-		}()
-		e = client.Consume(workerCtx, func(ctx context.Context, event domain.Event) error {
-			ctx = propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": event.TraceParent, "tracestate": event.TraceState})
-			ctx, span := otel.Tracer("event-platform").Start(ctx, role+".consume")
-			defer span.End()
-			if role == "analytics" {
-				return events.Project(ctx, event)
-			}
-			subs, e := control.RoomSubscriptions(ctx, event.Data.RequestedRoom)
-			if e != nil {
-				return e
-			}
-			return notifications.Route(ctx, event, subs, false)
-		}, func(ctx context.Context, id string) error {
-			return events.Deadletter(ctx, role, id, "invalid_event_contract")
-		})
-		stop()
-		<-background
-		return e
+		return nil
 	})
+}
+
+func runSenderRole(ctx context.Context, c Config, h *monitor.HTTP, owner string, control store.Control, notifications store.Notifications) error {
+	sender := channels.Sender{HTTP: h, AllowedSMTPHosts: c.SMTPHosts}
+	return tick(ctx, time.Second, func(ctx context.Context) error {
+		job, e := notifications.Claim(ctx, owner)
+		if e != nil || job == nil {
+			return e
+		}
+		parent := propagation.TraceContext{}.Extract(context.WithoutCancel(ctx), propagation.MapCarrier{"traceparent": job.TraceParent, "tracestate": job.TraceState})
+		deliveryCtx, span := otel.Tracer("event-platform").Start(parent, "sender.deliver")
+		defer span.End()
+		deliveryCtx, end := context.WithTimeout(deliveryCtx, 30*time.Second)
+		defer end()
+		target, e := control.ResolveTarget(deliveryCtx, job.TenantID, job.TargetID)
+		if e == nil {
+			e = sender.Send(deliveryCtx, target, job.Text, job.ID)
+		}
+		finishCtx, end := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer end()
+		slog.InfoContext(deliveryCtx, "notification_attempt", "task_id", job.ID, "event_id", job.EventID, "result", typeName(e), "trace_id", span.SpanContext().TraceID().String(), "span_id", span.SpanContext().SpanID().String())
+		return notifications.Finish(finishCtx, *job, e)
+	})
+}
+
+func runKafkaRole(ctx, initCtx context.Context, c Config, role string, control store.Control, events store.Events, notifications store.Notifications, projections store.Projections) error {
+	kafkaConfig := c.Kafka
+	if role == "router" {
+		kafkaConfig.Group = "live-notifications-v1"
+	}
+	if role == "analytics" {
+		kafkaConfig.Group = "live-analytics-v1"
+	}
+	client, e := bus.Open(initCtx, kafkaConfig)
+	if e != nil {
+		return e
+	}
+	defer resource.Close(client)
+	if role == "relay" {
+		return tick(ctx, time.Second, func(ctx context.Context) error { return events.PublishBatch(ctx, client.Publish) })
+	}
+	workerCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	background := make(chan error, 1)
+	go func() {
+		background <- tick(workerCtx, 5*time.Second, func(ctx context.Context) error {
+			if role == "analytics" {
+				return projections.RebuildNext(ctx)
+			}
+			return routeLiveSnapshots(ctx, control, events, notifications)
+		})
+	}()
+	e = client.Consume(workerCtx, func(ctx context.Context, event domain.Event) error {
+		ctx = propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": event.TraceParent, "tracestate": event.TraceState})
+		ctx, span := otel.Tracer("event-platform").Start(ctx, role+".consume")
+		defer span.End()
+		if role == "analytics" {
+			return events.Project(ctx, event)
+		}
+		subs, e := control.RoomSubscriptions(ctx, event.Data.RequestedRoom)
+		if e != nil {
+			return e
+		}
+		return notifications.Route(ctx, event, subs, false)
+	}, func(ctx context.Context, id string) error {
+		return events.Deadletter(ctx, role, id, "invalid_event_contract")
+	})
+	stop()
+	<-background
+	return e
+}
+
+func routeLiveSnapshots(ctx context.Context, control store.Control, events store.Events, notifications store.Notifications) error {
+	snapshots, e := events.LiveSnapshots(ctx)
+	if e != nil {
+		return e
+	}
+	for _, event := range snapshots {
+		routed, err := events.Routed(ctx, event.ID)
+		if err != nil {
+			return err
+		}
+		if !routed || time.Since(event.Time) > 2*time.Hour {
+			continue
+		}
+		subs, e := control.RoomSubscriptions(ctx, event.Data.RequestedRoom)
+		if e != nil {
+			return e
+		}
+		if e = notifications.Route(ctx, event, subs, true); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 func runWorker(ctx context.Context, path string, db *store.DB, telemetry *observability.Telemetry, events store.Events, jobs store.Notifications, retention int, worker func(context.Context) error) error {

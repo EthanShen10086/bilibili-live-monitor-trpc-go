@@ -112,7 +112,13 @@ func (f *Feishu) SendNotice(ctx context.Context, v NoticeView, text, key string)
 	return f.send(ctx, v.Card(), text, key)
 }
 
-func (f *Feishu) send(ctx context.Context, card map[string]any, text, key string) error {
+func (f *Feishu) send(ctx context.Context, card map[string]any, text, key string) (err error) {
+	start := time.Now()
+	defer func() {
+		if f.HTTP != nil {
+			recordFeishuRequest(f.HTTP.observer, classifyFeishuOutcome(err), time.Since(start))
+		}
+	}()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := f.Config.Notification

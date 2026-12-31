@@ -15,6 +15,7 @@ linters:
     - bodyclose
     - durationcheck
     - nolintlint
+    - gocyclo
   settings:
     staticcheck:
       checks: ["all", "-QF1003"] # Protocol decoder branch is clearer with explicit conditions.
@@ -24,12 +25,14 @@ linters:
     nolintlint:
       require-explanation: true
       require-specific: true
+    gocyclo:
+      min-complexity: 30
   exclusions:
     presets: []
     rules:
       # Test setup/cleanup assertions are reviewed; correctness analyzers still run.
       - path: _test\.go$
-        linters: [errcheck]
+        linters: [errcheck, gocyclo]
 formatters:
   enable: [gofumpt, goimports]
   settings:

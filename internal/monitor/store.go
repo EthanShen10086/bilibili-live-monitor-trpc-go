@@ -62,22 +62,19 @@ CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY,payload TEXT NOT NULL,statu
 	return &Store{db}, nil
 }
 
-func (s *Store) Observe(o Observation, catchup bool, ttl int) (bool, error) {
-	tx, e := s.DB.Begin()
-	if e != nil {
-		return false, e
-	}
-	defer resource.Rollback(tx)
-	var live int
-	var start, key sql.NullString
-	var lastLive sql.NullInt64
-	e = tx.QueryRow("SELECT live,start,key,last_live_at FROM observations WHERE room=?", o.RoomID).Scan(&live, &start, &key, &lastLive)
-	if e != nil && !errors.Is(e, sql.ErrNoRows) {
-		return false, e
-	}
-	k := ""
-	actual := o.Start
+type resolvedObservation struct {
+	key          string
+	actualStart  string
+	liveInt      int
+	sameSession  bool
+	nextLastLive sql.NullInt64
+}
+
+func resolveObservationState(o Observation, live int, start, key sql.NullString, lastLive sql.NullInt64) resolvedObservation {
+	k, actual := "", o.Start
+	l := 0
 	if o.Live {
+		l = 1
 		if o.Start != "" {
 			k = fmtRoom(o.RoomID) + ":start:" + o.Start
 		} else if live == 1 {
@@ -94,60 +91,68 @@ func (s *Store) Observe(o Observation, catchup bool, ttl int) (bool, error) {
 	} else {
 		actual = ""
 	}
-	l := 0
-	if o.Live {
-		l = 1
-	}
 	sameSession := o.Live && live == 1 && key.Valid && key.String == k
 	nextLastLive := lastLive
-	if o.Live {
-		// Remember when this session was last confirmed live. A legacy row
-		// without last_live_at keeps NULL until its next live observation.
-		if !sameSession || !lastLive.Valid || o.At-lastLive.Int64 >= lastLivePersistStepMs {
-			nextLastLive = sql.NullInt64{Int64: o.At, Valid: o.At > 0}
-		}
+	if o.Live && (!sameSession || !lastLive.Valid || o.At-lastLive.Int64 >= lastLivePersistStepMs) {
+		nextLastLive = sql.NullInt64{Int64: o.At, Valid: o.At > 0}
 	}
-	if errors.Is(e, sql.ErrNoRows) || live != l || start.String != actual || key.String != k {
-		_, e = tx.Exec("INSERT OR REPLACE INTO observations(room,live,start,key,last_live_at) VALUES(?,?,?,?,?)", o.RoomID, l, nullable(actual), nullable(k), nullableInt(nextLastLive))
-		if e != nil {
+	return resolvedObservation{key: k, actualStart: actual, liveInt: l, sameSession: sameSession, nextLastLive: nextLastLive}
+}
+
+func insertJobAffected(res sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func (s *Store) Observe(o Observation, catchup bool, ttl int) (bool, error) {
+	tx, e := s.DB.Begin()
+	if e != nil {
+		return false, e
+	}
+	defer resource.Rollback(tx)
+	var live int
+	var start, key sql.NullString
+	var lastLive sql.NullInt64
+	e = tx.QueryRow("SELECT live,start,key,last_live_at FROM observations WHERE room=?", o.RoomID).Scan(&live, &start, &key, &lastLive)
+	if e != nil && !errors.Is(e, sql.ErrNoRows) {
+		return false, e
+	}
+	state := resolveObservationState(o, live, start, key, lastLive)
+	if errors.Is(e, sql.ErrNoRows) || live != state.liveInt || start.String != state.actualStart || key.String != state.key {
+		if _, e = tx.Exec("INSERT OR REPLACE INTO observations(room,live,start,key,last_live_at) VALUES(?,?,?,?,?)", o.RoomID, state.liveInt, nullable(state.actualStart), nullable(state.key), nullableInt(state.nextLastLive)); e != nil {
 			return false, e
 		}
-	} else if o.Live && nextLastLive != lastLive {
-		if _, e = tx.Exec("UPDATE observations SET last_live_at=? WHERE room=?", nullableInt(nextLastLive), o.RoomID); e != nil {
+	} else if o.Live && state.nextLastLive != lastLive {
+		if _, e = tx.Exec("UPDATE observations SET last_live_at=? WHERE room=?", nullableInt(state.nextLastLive), o.RoomID); e != nil {
 			return false, e
 		}
 	}
-	if sameSession {
+	if state.sameSession {
 		return false, tx.Commit()
 	}
 	added := false
 	if endKey, endPayload, ok := liveEndJob(o, live, key, start, lastLive, catchup); ok {
 		r, err := tx.Exec("INSERT OR IGNORE INTO jobs(key,payload,next,expires) VALUES(?,?,?,?)", endKey, endPayload, o.At, o.At+int64(ttl)*60000)
-		if err != nil {
+		if added, err = insertJobAffected(r, err); err != nil {
 			return false, err
 		}
-		count, err := r.RowsAffected()
-		if err != nil {
-			return false, err
-		}
-		added = count > 0
 	}
-	if k != "" {
-		o.Start = actual
-		n := Notice{Observation: o, Key: k, Catchup: catchup}
-		b, err := json.Marshal(n)
+	if state.key != "" {
+		o.Start = state.actualStart
+		b, err := json.Marshal(Notice{Observation: o, Key: state.key, Catchup: catchup})
 		if err != nil {
 			return false, err
 		}
-		r, err := tx.Exec("INSERT OR IGNORE INTO jobs(key,payload,next,expires) VALUES(?,?,?,?)", k, string(b), o.At, o.At+int64(ttl)*60000)
-		if err != nil {
+		r, err := tx.Exec("INSERT OR IGNORE INTO jobs(key,payload,next,expires) VALUES(?,?,?,?)", state.key, string(b), o.At, o.At+int64(ttl)*60000)
+		if added, err = insertJobAffected(r, err); err != nil {
 			return false, err
 		}
-		count, err := r.RowsAffected()
-		if err != nil {
-			return false, err
-		}
-		added = count > 0
 	}
 	return added, tx.Commit()
 }

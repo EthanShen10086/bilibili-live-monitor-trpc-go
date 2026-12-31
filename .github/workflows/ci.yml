@@ -36,6 +36,7 @@ jobs:
       - name: cross compile
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/monitor-linux-amd64 ./cmd/monitor
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/monitor-darwin-arm64 ./cmd/monitor
       - run: python3 scripts/smoke.py
 

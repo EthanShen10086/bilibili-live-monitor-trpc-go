@@ -184,6 +184,22 @@ func (c Config) Validate() error {
 	if days := c.HistoryRetentionDays(); days < 0 || days > 3650 {
 		return fmt.Errorf("history_retention_days must be 0..3650")
 	}
+	if c.Deployment.Active != "local" && c.Deployment.Active != "cloud" {
+		return fmt.Errorf("invalid deployment.active")
+	}
+	if err := c.validateDetector(); err != nil {
+		return err
+	}
+	if err := c.validateNotification(); err != nil {
+		return err
+	}
+	if err := c.validateSchedule(); err != nil {
+		return err
+	}
+	return c.Transcript.validate()
+}
+
+func (c Config) validateDetector() error {
 	if v := c.Detector.Polling.NotifiedLiveMinutes; v != nil && (*v < 1 || *v > 60) {
 		return fmt.Errorf("notified_live_interval_minutes must be 1..60")
 	}
@@ -193,9 +209,6 @@ func (c Config) Validate() error {
 	}
 	if len(rooms) > 1 && c.Detector.Mode == "official" {
 		return fmt.Errorf("multi-room monitoring requires detector.mode polling; official events are bound to one anchor")
-	}
-	if f := c.Notification.Format; f != "" && f != "card" && f != "text" {
-		return fmt.Errorf("notification.format must be card or text")
 	}
 	if c.Detector.Mode != "polling" && c.Detector.Mode != "official" {
 		return fmt.Errorf("invalid detector mode")
@@ -209,15 +222,26 @@ func (c Config) Validate() error {
 	if c.PollingSeconds() < 1 || c.PollingSeconds() > 3600 || c.Detector.Polling.Timeout < 1 {
 		return fmt.Errorf("invalid polling interval/timeout")
 	}
+	return nil
+}
+
+func (c Config) validateNotification() error {
+	if f := c.Notification.Format; f != "" && f != "card" && f != "text" {
+		return fmt.Errorf("notification.format must be card or text")
+	}
 	if c.Notification.Mode != "feishu_group" && c.Notification.Mode != "feishu_private" {
 		return fmt.Errorf("invalid notification mode")
 	}
 	if c.Notification.TTL < 1 {
 		return fmt.Errorf("invalid notification TTL")
 	}
-	if c.Deployment.Active != "local" && c.Deployment.Active != "cloud" {
-		return fmt.Errorf("invalid deployment.active")
+	if c.Notification.Mode == "feishu_private" && c.Notification.Private.IDType != "open_id" && c.Notification.Private.IDType != "user_id" && c.Notification.Private.IDType != "union_id" {
+		return fmt.Errorf("invalid receive_id_type")
 	}
+	return nil
+}
+
+func (c Config) validateSchedule() error {
 	if _, e := time.LoadLocation(c.Schedule.Timezone); e != nil {
 		return fmt.Errorf("invalid timezone")
 	}
@@ -236,12 +260,6 @@ func (c Config) Validate() error {
 		if d < 1 || d > 7 {
 			return fmt.Errorf("weekday must be 1..7")
 		}
-	}
-	if c.Notification.Mode == "feishu_private" && c.Notification.Private.IDType != "open_id" && c.Notification.Private.IDType != "user_id" && c.Notification.Private.IDType != "union_id" {
-		return fmt.Errorf("invalid receive_id_type")
-	}
-	if err := c.Transcript.validate(); err != nil {
-		return err
 	}
 	return nil
 }
