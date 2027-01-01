@@ -32,6 +32,8 @@ jobs:
         run: CGO_ENABLED=0 go test -count=1 ./...
       - name: go test -race
         run: go test -race -count=1 ./...
+      - name: coverage floor check
+        run: make coverage-check
       - run: CGO_ENABLED=0 go build -o dist/monitor ./cmd/monitor
       - name: cross compile
         run: |

@@ -5,6 +5,18 @@
 ## [Unreleased]
 
 ### Added
+- Self-service DLQ operations: added `monitor dlq list [--limit N]` and `monitor dlq replay [--key KEY] [--limit N]` CLI subcommands, plus local HTTP `GET /admin/dlq` and `POST /admin/dlq/replay` endpoints (protected by `MONITOR_STATUS_TOKEN` when set) covering both SQLite failed jobs across all monitored rooms and NATS JetStream `bili.dlq.live` messages.
+- DLQ replay avoids duplicate delivery when both SQLite and NATS retain the same failure; admin HTTP endpoints reject cross-origin requests and malformed replay requests.
+- Cloud/multi-node NATS JetStream auth & TLS readiness: added optional `mq.token` (with `NATS_AUTH_TOKEN` env fallback) and `mq.tls_ca_file` validation and dial options.
+- Added `make coverage-check` CI coverage-floor gate (excluding `cmd/*` and generated `api/transcript/v1`) and eliminated all `0%` business packages across `internal/...`.
+
+### Fixed & Refactored
+- Prevented Git quality hooks from generating Python bytecode in exported snapshots, avoiding false positives in the subsequent secret scan.
+- Decoupled all tests in `internal/monitor` from the working-directory `config.yaml` via an isolated in-memory baseline fixture so `go test -race ./...` passes cleanly even when local production `config.yaml` has multi-room or MQ edits.
+- Refactored `RunWithDependencies` into cohesive helpers (`openWorkerResources`, `newWorkerLoop`, `registerMQDelivery`) with rollback-on-error resource cleanup.
+
+
+### Added
 - Optional NATS JetStream integration (mq: config, stream BILI_LIVE, subject bili.live.events, DLQ bili.dlq.live, durable consumer live-event-deliverer) with Nats-Msg-Id deduplication, NakWithDelay backoff retry, DLQ routing, and graceful fallback to local SQLite direct delivery during NATS outages.
 - Prometheus metrics live_monitor_mq_connected and live_monitor_mq_messages_total{direction,status}.
 - Embedded-NATS -race tests: TestSmoke_NATSJetStreamLiveEventsAndDLQ and TestEdge_NATSOutageFallback.

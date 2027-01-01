@@ -55,10 +55,7 @@ func TestRedisCacheFailureOpensBoundedCircuit(t *testing.T) {
 }
 
 func TestConfigRejectsTyposAndMultipleDocuments(t *testing.T) {
-	original, err := os.ReadFile("../../config.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	original := []byte(testBaselineConfigYAML)
 	for _, data := range []string{string(original) + "\nmisspelled_setting: true\n", string(original) + "\n---\nsubscription: {}\n", strings.Replace(string(original), "room_id:", "rom_id:", 1)} {
 		root := t.TempDir()
 		os.WriteFile(filepath.Join(root, "config.yaml"), []byte(data), 0o600)

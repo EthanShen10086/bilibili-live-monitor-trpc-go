@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -99,7 +100,7 @@ func CLI(ctx context.Context, o Options) error {
 		cmd = o.Args[0]
 	}
 	if cmd == "help" {
-		fmt.Println("monitor check-config [--probe] [--official-auth]\nmonitor platform-import-sqlite SOURCE_ROOT (stopped source, empty target)\nmonitor platform-check (connect selected backends; no messages)\nmonitor healthcheck live|ready|business\nmonitor platform-migrate\nmonitor backup /absolute/new-file.sqlite\nmonitor restore /absolute/backup.sqlite (empty stopped target)\nmonitor probe\nmonitor run\nmonitor status\nmonitor override set (--duration 4h | --until RFC3339) [--reason TEXT] | override status | override clear\nmonitor test-notification\nmonitor retry-failed\nmonitor confirm-start\nmonitor service install|start|stop|health|doctor|verify-recovery --side local|cloud\nmonitor switch local|cloud\nmonitor set-active local|cloud (initial setup only)")
+		fmt.Println("monitor check-config [--probe] [--official-auth]\nmonitor platform-import-sqlite SOURCE_ROOT (stopped source, empty target)\nmonitor platform-check (connect selected backends; no messages)\nmonitor healthcheck live|ready|business\nmonitor platform-migrate\nmonitor backup /absolute/new-file.sqlite\nmonitor restore /absolute/backup.sqlite (empty stopped target)\nmonitor probe\nmonitor run\nmonitor status\nmonitor override set (--duration 4h | --until RFC3339) [--reason TEXT] | override status | override clear\nmonitor test-notification\nmonitor retry-failed\nmonitor dlq list [--limit N] | dlq replay [--key KEY] [--limit N]\nmonitor confirm-start\nmonitor service install|start|stop|health|doctor|verify-recovery --side local|cloud\nmonitor switch local|cloud\nmonitor set-active local|cloud (initial setup only)")
 		return nil
 	}
 	c, e := Load(o.Root)
@@ -143,6 +144,8 @@ func CLI(ctx context.Context, o Options) error {
 		return cliStatus(ctx, o, c)
 	case "retry-failed":
 		return cliRetryFailed(ctx, o.Root, c)
+	case "dlq":
+		return cliDLQ(ctx, o, c)
 	case "service":
 		return cliService(ctx, o, c, arg)
 	case "switch":
@@ -556,4 +559,51 @@ func cliStateImport(root string) error {
 		return fmt.Errorf("state input too large")
 	}
 	return Import(root, string(b))
+}
+
+func cliDLQ(ctx context.Context, o Options, c Config) error {
+	if len(o.Args) < 2 {
+		return fmt.Errorf("usage: monitor dlq list [--limit N] | dlq replay [--key KEY] [--limit N]")
+	}
+	sub := o.Args[1]
+	limit := defaultDLQLimit
+	key := ""
+	for i := 2; i < len(o.Args); i++ {
+		switch o.Args[i] {
+		case "--limit":
+			if i+1 >= len(o.Args) {
+				return fmt.Errorf("missing --limit value")
+			}
+			v, err := strconv.Atoi(o.Args[i+1])
+			if err != nil || v <= 0 {
+				return fmt.Errorf("invalid --limit value")
+			}
+			limit = v
+			i++
+		case "--key":
+			if i+1 >= len(o.Args) {
+				return fmt.Errorf("missing --key value")
+			}
+			key = o.Args[i+1]
+			i++
+		default:
+			return fmt.Errorf("unknown dlq option: %s", o.Args[i])
+		}
+	}
+	switch sub {
+	case "list":
+		res, err := ListDLQ(ctx, o.Root, c, limit)
+		if err != nil {
+			return err
+		}
+		return Print(res)
+	case "replay":
+		res, err := ReplayDLQ(ctx, o.Root, c, key, limit)
+		if err != nil {
+			return err
+		}
+		return Print(res)
+	default:
+		return fmt.Errorf("unknown dlq action: %s", sub)
+	}
 }

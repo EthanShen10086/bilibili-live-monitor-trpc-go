@@ -729,8 +729,137 @@ func (w *workerLoop) step(ctx context.Context) error {
 	return w.waitNext(ctx, window, tail)
 }
 
-func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, deps Dependencies) (runErr error) {
+type workerResources struct {
+	deps        Dependencies
+	db          Repository
+	streams     TaskQueue
+	mq          *natsLiveBridge
+	host        string
+	nextCleanup time.Time
+	cleanup     func()
+}
+
+func openWorkerResources(lifeCtx context.Context, root string, c Config, h *HTTP, deps Dependencies) (*workerResources, error) {
 	deps = resolveDependencies(c, h, deps)
+	if err := c.Platform.Validate(c); err != nil {
+		return nil, err
+	}
+	if err := c.Credentials(); err != nil {
+		return nil, err
+	}
+	cleanups := []func(){}
+	rollback := func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}
+	release, err := Lock(root, "instance")
+	if err != nil {
+		return nil, err
+	}
+	cleanups = append(cleanups, release)
+
+	db, err := deps.OpenRepository(lifeCtx, root, c)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+	cleanups = append(cleanups, func() { resource.Close(db) })
+	db = endAwareRepository{Repository: db, enabled: c.LiveEndEnabled(), staleAfterMs: staleOfflineGap(c).Milliseconds()}
+
+	if c.Platform.CacheMode() == "redis" && c.Platform.WorkerRole() != "sender" {
+		cache, cacheErr := deps.OpenCache(c)
+		if cacheErr != nil {
+			rollback()
+			return nil, cacheErr
+		}
+		cleanups = append(cleanups, func() { resource.Close(cache) })
+		deps.Detector = cachedDetector{Detector: deps.Detector, cache: cache, now: deps.Clock.Now}
+	}
+	deps.Detector = observedDetector{deps.Detector, deps.Observer}
+
+	host, err := os.Hostname()
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+	var streams TaskQueue
+	if c.Platform.QueueMode() == "redis_streams" {
+		streams, err = deps.OpenQueue(c, db)
+		if err != nil {
+			rollback()
+			return nil, err
+		}
+		cleanups = append(cleanups, func() { resource.Close(streams) })
+	}
+	nextCleanup, err := db.NextCleanupAt(c.HistoryRetentionDays(), deps.Clock.Now())
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+	mqBridge := deps.mq
+	if c.MQ.Enabled && mqBridge == nil {
+		mqBridge = newNATSLiveBridge(c.MQ, deps.Observer)
+		mqBridge.Start(lifeCtx)
+		cleanups = append(cleanups, mqBridge.Close)
+	}
+	return &workerResources{
+		deps:        deps,
+		db:          db,
+		streams:     streams,
+		mq:          mqBridge,
+		host:        host,
+		nextCleanup: nextCleanup,
+		cleanup:     rollback,
+	}, nil
+}
+
+func newWorkerLoop(lifeCtx context.Context, root string, c Config, h *HTTP, res *workerResources) *workerLoop {
+	leader, distributed := res.db.(Leadership)
+	return &workerLoop{
+		root:            root,
+		c:               c,
+		h:               h,
+		deps:            res.deps,
+		lifeCtx:         lifeCtx,
+		db:              res.db,
+		leader:          leader,
+		distributed:     distributed,
+		streams:         res.streams,
+		mq:              res.mq,
+		queue:           QueueSchedule{Store: res.db, Dirty: true},
+		writer:          newStatusReporter(filepath.Join(root, "var/status.json")),
+		s:               initialStatus(c, res.host, res.deps.Clock.Now()),
+		deliveryDone:    make(chan deliveryResult, 1),
+		nextCleanup:     res.nextCleanup,
+		currentInterval: c.PollingSeconds(),
+		catchup:         true,
+	}
+}
+
+func (w *workerLoop) registerMQDelivery() func() {
+	if w.mq == nil {
+		return func() {}
+	}
+	roomID := w.c.Subscription.RoomID
+	w.mq.RegisterHandler(roomID, func(mCtx context.Context, env mqLiveEnvelope) error {
+		sendCtx, cancel := context.WithTimeout(mCtx, 40*time.Second)
+		defer cancel()
+		err := deliverNotice(sendCtx, w.deps.Notifier, noticeView(env.Notice, w.c, w.deps.roomAliases), noticeText(env.Notice, w.c, w.deps.roomAliases), env.EventKey)
+		job := &Job{Key: env.JobKey}
+		if raw, mErr := json.Marshal(env.Notice); mErr == nil {
+			job.Payload = string(raw)
+		}
+		select {
+		case w.deliveryDone <- deliveryResult{job: job, err: err}:
+		default:
+		}
+		return err
+	})
+	return func() { w.mq.UnregisterHandler(roomID) }
+}
+
+func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, deps Dependencies) (runErr error) {
 	lifeCtx, cancelLife := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelLife()
 	defer func() {
@@ -738,74 +867,12 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 			runErr = fmt.Errorf("worker panicked")
 		}
 	}()
-	if err := c.Platform.Validate(c); err != nil {
-		return err
-	}
-	if err := c.Credentials(); err != nil {
-		return err
-	}
-	release, err := Lock(root, "instance")
+	res, err := openWorkerResources(lifeCtx, root, c, h, deps)
 	if err != nil {
 		return err
 	}
-	defer release()
-	db, err := deps.OpenRepository(lifeCtx, root, c)
-	if err != nil {
-		return err
-	}
-	defer resource.Close(db)
-	db = endAwareRepository{Repository: db, enabled: c.LiveEndEnabled(), staleAfterMs: staleOfflineGap(c).Milliseconds()}
-	if c.Platform.CacheMode() == "redis" && c.Platform.WorkerRole() != "sender" {
-		cache, cacheErr := deps.OpenCache(c)
-		if cacheErr != nil {
-			return cacheErr
-		}
-		defer resource.Close(cache)
-		deps.Detector = cachedDetector{Detector: deps.Detector, cache: cache, now: deps.Clock.Now}
-	}
-	deps.Detector = observedDetector{deps.Detector, deps.Observer}
-	host, err := os.Hostname()
-	if err != nil {
-		return err
-	}
-	var streams TaskQueue
-	if c.Platform.QueueMode() == "redis_streams" {
-		streams, err = deps.OpenQueue(c, db)
-		if err != nil {
-			return err
-		}
-		defer resource.Close(streams)
-	}
-	nextCleanup, err := db.NextCleanupAt(c.HistoryRetentionDays(), deps.Clock.Now())
-	if err != nil {
-		return err
-	}
-	leader, distributed := db.(Leadership)
-	mqBridge := deps.mq
-	if c.MQ.Enabled && mqBridge == nil {
-		mqBridge = newNATSLiveBridge(c.MQ, deps.Observer)
-		mqBridge.Start(lifeCtx)
-		defer mqBridge.Close()
-	}
-	w := &workerLoop{
-		root:            root,
-		c:               c,
-		h:               h,
-		deps:            deps,
-		lifeCtx:         lifeCtx,
-		db:              db,
-		leader:          leader,
-		distributed:     distributed,
-		streams:         streams,
-		mq:              mqBridge,
-		queue:           QueueSchedule{Store: db, Dirty: true},
-		writer:          newStatusReporter(filepath.Join(root, "var/status.json")),
-		s:               initialStatus(c, host, deps.Clock.Now()),
-		deliveryDone:    make(chan deliveryResult, 1),
-		nextCleanup:     nextCleanup,
-		currentInterval: c.PollingSeconds(),
-		catchup:         true,
-	}
+	defer res.cleanup()
+	w := newWorkerLoop(lifeCtx, root, c, h, res)
 	if err := w.queue.Refresh(w.now()); err != nil {
 		return err
 	}
@@ -825,26 +892,9 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 	if err := w.report(); err != nil {
 		return err
 	}
-	if w.mq != nil {
-		roomID := c.Subscription.RoomID
-		w.mq.RegisterHandler(roomID, func(mCtx context.Context, env mqLiveEnvelope) error {
-			sendCtx, cancel := context.WithTimeout(mCtx, 40*time.Second)
-			defer cancel()
-			err := deliverNotice(sendCtx, w.deps.Notifier, noticeView(env.Notice, w.c, w.deps.roomAliases), noticeText(env.Notice, w.c, w.deps.roomAliases), env.EventKey)
-			job := &Job{Key: env.JobKey}
-			if raw, mErr := json.Marshal(env.Notice); mErr == nil {
-				job.Payload = string(raw)
-			}
-			select {
-			case w.deliveryDone <- deliveryResult{job: job, err: err}:
-			default:
-			}
-			return err
-		})
-		defer w.mq.UnregisterHandler(roomID)
-	}
-	w.transcripts = startTranscriptDispatcher(lifeCtx, c, deps.Transcript)
-	w.transcripts.observer = deps.Observer
+	defer w.registerMQDelivery()()
+	w.transcripts = startTranscriptDispatcher(lifeCtx, c, res.deps.Transcript)
+	w.transcripts.observer = res.deps.Observer
 	defer w.transcripts.Close()
 	defer func() { runErr = errors.Join(runErr, w.cleanupOfficial()) }()
 	for ctx.Err() == nil {

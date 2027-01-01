@@ -16,11 +16,8 @@ func boolPtr(v bool) *bool { return &v }
 func loadRoomConfig(t *testing.T, body string) Config {
 	t.Helper()
 	root := t.TempDir()
-	// Start from the repository config so unrelated required sections stay valid.
-	base, err := os.ReadFile("../../config.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Start from the isolated baseline fixture so local config.yaml edits never pollute tests.
+	base := []byte(testBaselineConfigYAML)
 	lines := []string{}
 	skip := false
 	for _, line := range strings.Split(string(base), "\n") {

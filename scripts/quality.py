@@ -90,7 +90,7 @@ def unit():
     for source in list((ROOT / 'bin').iterdir()) + list((ROOT / 'deploy').rglob('*.sh')):
         if source.is_file() and source.read_text().startswith('#!/'):
             run(['sh', '-n', str(source)])
-    run(['python3', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-v'])
+    run(['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-v'])
     run(['go', 'test', '-race', '-timeout=2m', './...'])
 
 def integration():
