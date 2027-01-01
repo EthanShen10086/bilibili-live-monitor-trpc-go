@@ -361,8 +361,12 @@ deployment:
 		t.Fatalf("platform-check in sqlite mode: %v", err)
 	}
 	// confirm-start (invalid / missing)
-	if err := CLI(ctx, Options{Root: dir, Args: []string{"confirm-start"}}); err != nil {
-		t.Fatalf("confirm-start: %v", err)
+	if err := CLI(ctx, Options{Root: dir, Args: []string{"confirm-start"}}); runtime.GOOS == "darwin" {
+		if err != nil {
+			t.Fatalf("confirm-start: %v", err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), "boot confirmation requires macOS") {
+		t.Fatalf("confirm-start should require macOS, got: %v", err)
 	}
 	// service unknown action
 	if err := CLI(ctx, Options{Root: dir, Side: "local", Args: []string{"service", "bogus"}}); err == nil {
@@ -502,11 +506,20 @@ func TestOfficialWebsocketSendReadAndAwaitApproval(t *testing.T) {
 
 	// Confirm + AwaitApproval (already approved -> returns nil immediately)
 	dir := t.TempDir()
-	if err := Confirm(dir); err != nil {
-		t.Fatalf("Confirm: %v", err)
-	}
-	if err := AwaitApproval(context.Background(), dir, cfg); err != nil {
-		t.Fatalf("AwaitApproval: %v", err)
+	if runtime.GOOS == "darwin" {
+		if err := Confirm(dir); err != nil {
+			t.Fatalf("Confirm: %v", err)
+		}
+		if err := AwaitApproval(context.Background(), dir, cfg); err != nil {
+			t.Fatalf("AwaitApproval: %v", err)
+		}
+	} else {
+		if err := Confirm(dir); err == nil || !strings.Contains(err.Error(), "boot confirmation requires macOS") {
+			t.Fatalf("Confirm should require macOS, got: %v", err)
+		}
+		if err := AwaitApproval(context.Background(), dir, cfg); err == nil || !strings.Contains(err.Error(), "boot confirmation requires macOS") {
+			t.Fatalf("AwaitApproval should require macOS, got: %v", err)
+		}
 	}
 
 	// OpenPostgres unreachable fails cleanly
@@ -603,8 +616,12 @@ deployment:
 	_ = st.Close()
 
 	// confirm-start, set-active, retry, state-export, state-import
-	if err := CLI(ctx, Options{Root: dir, Args: []string{"confirm-start"}}); err != nil {
-		t.Fatalf("confirm-start: %v", err)
+	if err := CLI(ctx, Options{Root: dir, Args: []string{"confirm-start"}}); runtime.GOOS == "darwin" {
+		if err != nil {
+			t.Fatalf("confirm-start: %v", err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), "boot confirmation requires macOS") {
+		t.Fatalf("confirm-start should require macOS, got: %v", err)
 	}
 	if err := CLI(ctx, Options{Root: dir, Args: []string{"set-active", side}}); err != nil {
 		t.Fatalf("set-active: %v", err)
