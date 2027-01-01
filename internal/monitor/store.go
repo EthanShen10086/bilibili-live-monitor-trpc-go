@@ -182,6 +182,18 @@ func (s *Store) Sent(k string) error {
 	return e
 }
 
+func (s *Store) IsSent(k string) (bool, error) {
+	var status string
+	err := s.DB.QueryRow("SELECT status FROM jobs WHERE key=?", k).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return status == "sent", nil
+}
+
 func (s *Store) Failed(j *Job, err error, now time.Time) error {
 	state := "failed"
 	if Retryable(err) {

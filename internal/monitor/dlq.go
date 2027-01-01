@@ -228,6 +228,9 @@ func reconcileLocalDLQDatabase(path, key string, now time.Time, ttl time.Duratio
 
 func connectNATSJetStream(cfg MQConfig) (*nats.Conn, nats.JetStreamContext, error) {
 	cfg = cfg.normalized()
+	if err := checkTestLiveNATSGuard(cfg.NatsURL); err != nil {
+		return nil, nil, err
+	}
 	opts, err := cfg.dialOptions(
 		nats.Name("bilibili-live-monitor-dlq"),
 		nats.Timeout(defaultMQConnectTimeout),
