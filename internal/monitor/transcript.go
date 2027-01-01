@@ -131,15 +131,18 @@ type transcriptEvent struct {
 
 // transcriptDispatcher serializes Start/Stop RPCs off the notification loop.
 type transcriptDispatcher struct {
-	client   LiveTranscript
-	timeout  time.Duration
-	events   chan transcriptEvent
-	cancel   context.CancelFunc
-	done     chan struct{}
-	mu       sync.Mutex
-	live     map[int64]bool
-	started  map[int64]bool
-	starting map[int64]bool
+	client       LiveTranscript
+	observer     Observer
+	timeout      time.Duration
+	maxRetries   int
+	retryBackoff time.Duration
+	events       chan transcriptEvent
+	cancel       context.CancelFunc
+	done         chan struct{}
+	mu           sync.Mutex
+	live         map[int64]bool
+	started      map[int64]bool
+	starting     map[int64]bool
 	// traces keeps one trace id per live session so StartLiveJob and the
 	// matching StopLiveJob share it across the transcript service boundary.
 	traces map[int64]string
@@ -155,15 +158,17 @@ func startTranscriptDispatcher(parent context.Context, c Config, injected LiveTr
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	d := &transcriptDispatcher{
-		client:   client,
-		timeout:  c.Transcript.timeout(),
-		events:   make(chan transcriptEvent, transcriptQueueSize),
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		live:     map[int64]bool{},
-		started:  map[int64]bool{},
-		starting: map[int64]bool{},
-		traces:   map[int64]string{},
+		client:       client,
+		timeout:      c.Transcript.timeout(),
+		maxRetries:   2,
+		retryBackoff: 500 * time.Millisecond,
+		events:       make(chan transcriptEvent, transcriptQueueSize),
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		live:         map[int64]bool{},
+		started:      map[int64]bool{},
+		starting:     map[int64]bool{},
+		traces:       map[int64]string{},
 	}
 	go d.loop(ctx)
 	return d
@@ -202,10 +207,18 @@ func (d *transcriptDispatcher) Observe(o Observation) {
 	}
 }
 
+func transcriptAction(start bool) string {
+	if start {
+		return "start"
+	}
+	return "stop"
+}
+
 func (d *transcriptDispatcher) enqueue(ev transcriptEvent) {
 	select {
 	case d.events <- ev:
 	default:
+		recordRPCDispatch(d.observer, transcriptAction(ev.start), "dropped")
 		slog.Error("transcript_queue_full", "room_id", ev.obs.RoomID, "start", ev.start)
 	}
 }
@@ -233,17 +246,45 @@ func (d *transcriptDispatcher) safeHandle(ctx context.Context, ev transcriptEven
 	d.handle(ctx, ev)
 }
 
-func (d *transcriptDispatcher) handle(ctx context.Context, ev transcriptEvent) {
+func (d *transcriptDispatcher) invokeOnce(ctx context.Context, ev transcriptEvent, traceID string) error {
 	callCtx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
+	callCtx = WithTraceID(callCtx, traceID)
+	if ev.start {
+		return d.client.StartLiveJob(callCtx, ev.obs)
+	}
+	return d.client.StopLiveJob(callCtx, ev.obs.RoomID)
+}
+
+func (d *transcriptDispatcher) handle(ctx context.Context, ev transcriptEvent) {
 	traceID := ev.traceID
 	if traceID == "" {
 		traceID = NewTraceID()
 	}
-	callCtx = WithTraceID(callCtx, traceID)
+	action := transcriptAction(ev.start)
+	maxAttempts := 1 + max(0, d.maxRetries)
 	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = d.invokeOnce(ctx, ev, traceID)
+		if err == nil {
+			recordRPCDispatch(d.observer, action, "ok")
+			break
+		}
+		if attempt+1 < maxAttempts && ctx.Err() == nil {
+			recordRPCDispatch(d.observer, action, "retry")
+			wait := d.retryBackoff * time.Duration(attempt+1)
+			if wait > 0 {
+				if pauseErr := Pause(ctx, wait); pauseErr != nil {
+					err = pauseErr
+					recordRPCDispatch(d.observer, action, "failed")
+					break
+				}
+			}
+			continue
+		}
+		recordRPCDispatch(d.observer, action, "failed")
+	}
 	if ev.start {
-		err = d.client.StartLiveJob(callCtx, ev.obs)
 		d.mu.Lock()
 		d.starting[ev.obs.RoomID] = false
 		if err != nil {
@@ -258,7 +299,6 @@ func (d *transcriptDispatcher) handle(ctx context.Context, ev transcriptEvent) {
 		d.mu.Unlock()
 		return
 	}
-	err = d.client.StopLiveJob(callCtx, ev.obs.RoomID)
 	if err != nil {
 		slog.Error("transcript_stop_failed", "room_id", ev.obs.RoomID, "trace_id", traceID, "stage", "stop_live_job", "error", RedactSecrets(err.Error()))
 		return

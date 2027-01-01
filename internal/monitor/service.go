@@ -154,6 +154,8 @@ type workerLoop struct {
 	currentRoomID   int64
 	currentInterval int
 	failures        int
+	blindSpotSince  time.Time
+	lastExpired     int
 	wasWindow       bool
 	tailing         bool
 	catchup         bool
@@ -165,6 +167,12 @@ func (w *workerLoop) now() time.Time { return w.deps.Clock.Now() }
 
 func (w *workerLoop) report() error {
 	now := w.now()
+	if exp := w.queue.Counts["expired"]; exp > w.lastExpired {
+		for i := 0; i < exp-w.lastExpired; i++ {
+			recordNotification(w.deps.Observer, "dropped")
+		}
+		w.lastExpired = exp
+	}
 	w.s.Pending = w.queue.Counts
 	w.s.OldestPending = w.queue.OldestPending
 	w.s.QueueRefreshes = w.queue.Refreshes
@@ -195,6 +203,7 @@ func (w *workerLoop) finishDelivery(result deliveryResult) error {
 			ev, lat := publishToPushLatency(sentNotice, sentTime)
 			recordPublishToPush(w.deps.Observer, ev, lat)
 		}
+		recordNotification(w.deps.Observer, "ok")
 		Event(w.root, "notice_sent", map[string]any{"key": result.job.Key, "sent_at": w.s.LastSent})
 	} else {
 		if err := w.db.Failed(result.job, result.err, w.now()); err != nil {
@@ -204,6 +213,9 @@ func (w *workerLoop) finishDelivery(result deliveryResult) error {
 		w.s.NotificationState = "blocked"
 		if Retryable(result.err) {
 			w.s.NotificationState = "retrying"
+			recordNotification(w.deps.Observer, "retry")
+		} else {
+			recordNotification(w.deps.Observer, "failed")
 		}
 		w.s.NotificationFailures++
 		Event(w.root, "notification_error", w.s.NotificationError)
@@ -357,6 +369,11 @@ func (w *workerLoop) pollOnce(ctx context.Context, now time.Time, tail bool) err
 	o, err := w.deps.Detector.Probe(ctx, w.c)
 	if err != nil {
 		recordPollDuration(w.deps.Observer, time.Since(pollStart))
+		if w.blindSpotSince.IsZero() {
+			w.blindSpotSince = now
+		}
+		recordPollOutcome(w.deps.Observer, classifyPollOutcome(err))
+		setBlindSpotSeconds(w.deps.Observer, now.Sub(w.blindSpotSince))
 		w.failures++
 		w.blocked = !Retryable(err)
 		w.s.State = "retrying"
@@ -377,6 +394,9 @@ func (w *workerLoop) pollOnce(ctx context.Context, now time.Time, tail bool) err
 		}
 	}
 	recordPollDuration(w.deps.Observer, time.Since(pollStart))
+	recordPollOutcome(w.deps.Observer, "ok")
+	w.blindSpotSince = time.Time{}
+	setBlindSpotSeconds(w.deps.Observer, 0)
 	setBiliRiskBackoff(w.deps.Observer, 0)
 	w.failures = 0
 	w.s.State = "healthy"
@@ -776,6 +796,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		return err
 	}
 	w.transcripts = startTranscriptDispatcher(lifeCtx, c, deps.Transcript)
+	w.transcripts.observer = deps.Observer
 	defer w.transcripts.Close()
 	defer func() { runErr = errors.Join(runErr, w.cleanupOfficial()) }()
 	for ctx.Err() == nil {
