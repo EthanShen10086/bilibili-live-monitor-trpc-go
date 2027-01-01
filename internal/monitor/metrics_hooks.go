@@ -16,6 +16,10 @@ type MetricsObserver interface {
 	RecordBiliRisk(endpoint, code string)
 	SetBiliRiskBackoff(d time.Duration)
 	RecordFeishuRequest(outcome string, d time.Duration)
+	RecordNotification(status string)
+	RecordRPCDispatch(action, status string)
+	RecordPollOutcome(outcome string)
+	SetBlindSpotSeconds(d time.Duration)
 }
 
 // IsBilibiliRiskCode reports whether an HTTP status or Bilibili API error code
@@ -131,5 +135,45 @@ func setBiliRiskBackoff(obs Observer, d time.Duration) {
 func recordFeishuRequest(obs Observer, outcome string, d time.Duration) {
 	if m, ok := obs.(MetricsObserver); ok {
 		m.RecordFeishuRequest(outcome, clampNonNegative(d))
+	}
+}
+
+func classifyPollOutcome(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	if !Retryable(err) {
+		return "blocked"
+	}
+	outcome, _ := classifyBiliOutcome(err)
+	switch outcome {
+	case "risk", "timeout":
+		return outcome
+	default:
+		return "error"
+	}
+}
+
+func recordNotification(obs Observer, status string) {
+	if m, ok := obs.(MetricsObserver); ok {
+		m.RecordNotification(status)
+	}
+}
+
+func recordRPCDispatch(obs Observer, action, status string) {
+	if m, ok := obs.(MetricsObserver); ok {
+		m.RecordRPCDispatch(action, status)
+	}
+}
+
+func recordPollOutcome(obs Observer, outcome string) {
+	if m, ok := obs.(MetricsObserver); ok {
+		m.RecordPollOutcome(outcome)
+	}
+}
+
+func setBlindSpotSeconds(obs Observer, d time.Duration) {
+	if m, ok := obs.(MetricsObserver); ok {
+		m.SetBlindSpotSeconds(clampNonNegative(d))
 	}
 }

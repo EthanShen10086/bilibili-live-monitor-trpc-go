@@ -41,6 +41,10 @@ type Telemetry struct {
 	biliRiskBackoff                                                    prometheus.Gauge
 	feishuRequests                                                     *prometheus.CounterVec
 	feishuDuration                                                     prometheus.Histogram
+	notifications                                                      *prometheus.CounterVec
+	rpcDispatches                                                      *prometheus.CounterVec
+	pollOutcomes                                                       *prometheus.CounterVec
+	blindSpotSeconds                                                   prometheus.Gauge
 	processStartTime                                                   prometheus.Gauge
 	lastProgress, lastObservation, lastSent, leadership, oldestPending prometheus.Gauge
 	rss                                                                rssCache
@@ -119,6 +123,22 @@ func (t *Telemetry) registerDomainMetrics() {
 		Help:    "Feishu notification delivery duration in seconds.",
 		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 40},
 	})
+	t.notifications = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "live_monitor_notification_total",
+		Help: "Notification delivery outcomes by final or intermediate status (ok, retry, failed, dropped).",
+	}, []string{"status"})
+	t.rpcDispatches = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "live_monitor_rpc_dispatch_total",
+		Help: "Transcript RPC dispatch outcomes by action (start, stop) and status (ok, retry, failed, dropped).",
+	}, []string{"action", "status"})
+	t.pollOutcomes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "live_monitor_poll_total",
+		Help: "Polling cycle outcomes (ok, risk, timeout, error, blocked).",
+	}, []string{"outcome"})
+	t.blindSpotSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "live_monitor_blind_spot_seconds",
+		Help: "Continuous polling blind-spot duration in seconds (0 when last poll succeeded).",
+	})
 	t.processStartTime = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "live_monitor_process_start_time_seconds",
 		Help: "Unix timestamp in seconds when the live monitor process started.",
@@ -132,6 +152,7 @@ func (t *Telemetry) registerDomainMetrics() {
 		t.publishToPush, t.pollDuration,
 		t.biliAPIRequests, t.biliAPIDuration, t.biliRiskEvents, t.biliRiskBackoff,
 		t.feishuRequests, t.feishuDuration,
+		t.notifications, t.rpcDispatches, t.pollOutcomes, t.blindSpotSeconds,
 		t.processStartTime, processRSS,
 	)
 }
@@ -155,6 +176,18 @@ func (t *Telemetry) initDefaultSeries() {
 	for _, outcome := range []string{"ok", "timeout", "http_5xx", "http_4xx", "api_error", "error"} {
 		t.feishuRequests.WithLabelValues(outcome)
 	}
+	for _, status := range []string{"ok", "retry", "failed", "dropped"} {
+		t.notifications.WithLabelValues(status)
+	}
+	for _, action := range []string{"start", "stop"} {
+		for _, status := range []string{"ok", "retry", "failed", "dropped"} {
+			t.rpcDispatches.WithLabelValues(action, status)
+		}
+	}
+	for _, outcome := range []string{"ok", "risk", "timeout", "error", "blocked"} {
+		t.pollOutcomes.WithLabelValues(outcome)
+	}
+	t.blindSpotSeconds.Set(0)
 }
 
 func (t *Telemetry) registerBuildInfo() {
@@ -235,6 +268,22 @@ func (t *Telemetry) SetBiliRiskBackoff(d time.Duration) {
 func (t *Telemetry) RecordFeishuRequest(outcome string, d time.Duration) {
 	t.feishuRequests.WithLabelValues(outcome).Inc()
 	t.feishuDuration.Observe(d.Seconds())
+}
+
+func (t *Telemetry) RecordNotification(status string) {
+	t.notifications.WithLabelValues(status).Inc()
+}
+
+func (t *Telemetry) RecordRPCDispatch(action, status string) {
+	t.rpcDispatches.WithLabelValues(action, status).Inc()
+}
+
+func (t *Telemetry) RecordPollOutcome(outcome string) {
+	t.pollOutcomes.WithLabelValues(outcome).Inc()
+}
+
+func (t *Telemetry) SetBlindSpotSeconds(d time.Duration) {
+	t.blindSpotSeconds.Set(d.Seconds())
 }
 
 func (t *Telemetry) Report(s monitor.Status) {
