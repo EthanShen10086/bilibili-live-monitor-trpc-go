@@ -177,3 +177,21 @@ func setBlindSpotSeconds(obs Observer, d time.Duration) {
 		m.SetBlindSpotSeconds(clampNonNegative(d))
 	}
 }
+
+// MQMetricsObserver is an optional extension of Observer for NATS JetStream metrics.
+type MQMetricsObserver interface {
+	SetMQConnected(connected bool)
+	RecordMQMessage(direction, status string)
+}
+
+func setMQConnected(obs Observer, connected bool) {
+	if m, ok := obs.(MQMetricsObserver); ok {
+		m.SetMQConnected(connected)
+	}
+}
+
+func recordMQMessage(obs Observer, direction, status string) {
+	if m, ok := obs.(MQMetricsObserver); ok {
+		m.RecordMQMessage(direction, status)
+	}
+}

@@ -81,6 +81,7 @@ type Config struct {
 		} `yaml:"cloud"`
 	} `yaml:"deployment"`
 	Transcript TranscriptConfig `yaml:"transcript"`
+	MQ         MQConfig         `yaml:"mq"`
 
 	// isolated marks a per-room derived configuration; roomAlias is its label.
 	isolated  bool
@@ -116,6 +117,7 @@ func Load(root string) (Config, error) {
 		return c, e
 	}
 	c.applyTranscriptDefaults()
+	c.MQ = c.MQ.normalized()
 	return c, c.Validate()
 }
 
@@ -196,7 +198,10 @@ func (c Config) Validate() error {
 	if err := c.validateSchedule(); err != nil {
 		return err
 	}
-	return c.Transcript.validate()
+	if e := c.Transcript.validate(); e != nil {
+		return e
+	}
+	return c.MQ.validate()
 }
 
 func (c Config) validateDetector() error {

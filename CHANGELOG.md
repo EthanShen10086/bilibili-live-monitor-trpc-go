@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- Optional NATS JetStream integration (mq: config, stream BILI_LIVE, subject bili.live.events, DLQ bili.dlq.live, durable consumer live-event-deliverer) with Nats-Msg-Id deduplication, NakWithDelay backoff retry, DLQ routing, and graceful fallback to local SQLite direct delivery during NATS outages.
+- Prometheus metrics live_monitor_mq_connected and live_monitor_mq_messages_total{direction,status}.
+- Embedded-NATS -race tests: TestSmoke_NATSJetStreamLiveEventsAndDLQ and TestEdge_NATSOutageFallback.
+
+
+### Added
 - Added commercial-grade SLI Prometheus metrics on `:19029/metrics` (`live_monitor_notification_total{status}`, `live_monitor_rpc_dispatch_total{action,status}`, `live_monitor_poll_total{outcome}`, `live_monitor_blind_spot_seconds`) and bounded non-blocking retry + queue-full drop tracking for transcript RPC dispatches.
 - Added full backend testing pyramid (`internal/monitor/commercial_pyramid_test.go`, `internal/observability/sli_metrics_test.go`) covering API/contract boundaries, rapid start/stop flapping, midnight weekday schedule rollover, Feishu 429/500 retry, transcript RPC retry/drop, blind-spot tracking, SQLite crash recovery, secret redaction, and bounded benchmarks.
 - Added TestSmoke_* main-flow smoke regression suite (live start/end Feishu cards, schedule & override expiry, dual-room transcript isolation, risk/health & SQLite restart recovery) and enforced it in make smoke, .githooks/pre-push, and GitHub CI.

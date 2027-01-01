@@ -245,6 +245,12 @@ func RunSupervised(ctx context.Context, root string, c Config, h *HTTP, deps Dep
 	aliases := newRoomAliases(rooms)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if c.MQ.Enabled && deps.mq == nil {
+		bridge := newNATSLiveBridge(c.MQ, deps.Observer)
+		bridge.Start(runCtx)
+		defer bridge.Close()
+		deps.mq = bridge
+	}
 	var wg sync.WaitGroup
 	primaryDone := make(chan error, 1)
 	for i, r := range rooms {

@@ -141,6 +141,7 @@ type workerLoop struct {
 	leader          Leadership
 	distributed     bool
 	streams         TaskQueue
+	mq              *natsLiveBridge
 	queue           QueueSchedule
 	writer          *statusReporter
 	transcripts     *transcriptDispatcher
@@ -593,12 +594,34 @@ func (w *workerLoop) dispatchJob(ctx context.Context) error {
 	if json.Unmarshal([]byte(job.Payload), &n) != nil {
 		return fmt.Errorf("invalid durable notification payload")
 	}
-	sendCtx, cancel := context.WithTimeout(w.lifeCtx, 40*time.Second)
-	w.cancelDelivery = cancel
 	sendKey := job.Key
 	if w.distributed {
 		sendKey = w.c.Platform.SubscriptionID + ":" + job.Key
 	}
+	if w.mq != nil && w.mq.Connected() {
+		kind := "live_start"
+		if n.IsEnd() {
+			kind = "live_end"
+		} else if n.Catchup {
+			kind = "live_catchup"
+		}
+		env := mqLiveEnvelope{
+			EventKey:  sendKey,
+			JobKey:    job.Key,
+			Kind:      kind,
+			RoomID:    w.c.Subscription.RoomID,
+			Notice:    n,
+			CreatedAt: w.now().UnixMilli(),
+		}
+		if err := w.mq.Publish(ctx, env); err == nil {
+			w.inFlight = job
+			w.s.Sending = true
+			w.s.NotificationAttempts++
+			return nil
+		}
+	}
+	sendCtx, cancel := context.WithTimeout(w.lifeCtx, 40*time.Second)
+	w.cancelDelivery = cancel
 	w.inFlight = job
 	w.s.Sending = true
 	w.s.NotificationAttempts++
@@ -758,6 +781,12 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		return err
 	}
 	leader, distributed := db.(Leadership)
+	mqBridge := deps.mq
+	if c.MQ.Enabled && mqBridge == nil {
+		mqBridge = newNATSLiveBridge(c.MQ, deps.Observer)
+		mqBridge.Start(lifeCtx)
+		defer mqBridge.Close()
+	}
 	w := &workerLoop{
 		root:            root,
 		c:               c,
@@ -768,6 +797,7 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 		leader:          leader,
 		distributed:     distributed,
 		streams:         streams,
+		mq:              mqBridge,
 		queue:           QueueSchedule{Store: db, Dirty: true},
 		writer:          newStatusReporter(filepath.Join(root, "var/status.json")),
 		s:               initialStatus(c, host, deps.Clock.Now()),
@@ -794,6 +824,24 @@ func RunWithDependencies(ctx context.Context, root string, c Config, h *HTTP, de
 	}()
 	if err := w.report(); err != nil {
 		return err
+	}
+	if w.mq != nil {
+		roomID := c.Subscription.RoomID
+		w.mq.RegisterHandler(roomID, func(mCtx context.Context, env mqLiveEnvelope) error {
+			sendCtx, cancel := context.WithTimeout(mCtx, 40*time.Second)
+			defer cancel()
+			err := deliverNotice(sendCtx, w.deps.Notifier, noticeView(env.Notice, w.c, w.deps.roomAliases), noticeText(env.Notice, w.c, w.deps.roomAliases), env.EventKey)
+			job := &Job{Key: env.JobKey}
+			if raw, mErr := json.Marshal(env.Notice); mErr == nil {
+				job.Payload = string(raw)
+			}
+			select {
+			case w.deliveryDone <- deliveryResult{job: job, err: err}:
+			default:
+			}
+			return err
+		})
+		defer w.mq.UnregisterHandler(roomID)
 	}
 	w.transcripts = startTranscriptDispatcher(lifeCtx, c, deps.Transcript)
 	w.transcripts.observer = deps.Observer
