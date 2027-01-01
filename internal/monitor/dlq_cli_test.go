@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -245,9 +246,14 @@ func TestCLISubcommandsAndOptions(t *testing.T) {
 	if err := CLI(context.Background(), Options{Root: root, Args: []string{"dlq", "list", "--limit", "bad"}}); err == nil {
 		t.Fatal("expected invalid --limit error")
 	}
-	// confirm-start
-	if err := CLI(context.Background(), Options{Root: root, Args: []string{"confirm-start"}}); err != nil {
-		t.Fatalf("cli confirm-start: %v", err)
+	// confirm-start is supported only on macOS.
+	confirmErr := CLI(context.Background(), Options{Root: root, Args: []string{"confirm-start"}})
+	if runtime.GOOS == "darwin" {
+		if confirmErr != nil {
+			t.Fatalf("cli confirm-start: %v", confirmErr)
+		}
+	} else if confirmErr == nil || !strings.Contains(confirmErr.Error(), "boot confirmation requires macOS") {
+		t.Fatalf("expected confirm-start to reject non-macOS platform, got %v", confirmErr)
 	}
 	// backup & restore
 	backupFile := filepath.Join(t.TempDir(), "backup.sqlite")
