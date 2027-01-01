@@ -199,6 +199,55 @@ func (s *Store) Retry(now time.Time) (int64, error) {
 	return r.RowsAffected()
 }
 
+// ListFailedJobs returns permanently failed notification jobs stored in SQLite.
+func (s *Store) ListFailedJobs(limit int) ([]DLQEntry, error) {
+	limit = normalizeDLQLimit(limit)
+	rows, err := s.DB.Query("SELECT key,payload,attempts,expires,COALESCE(last_error,'') FROM jobs WHERE status='failed' ORDER BY next DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer resource.Close(rows)
+	entries := []DLQEntry{}
+	for rows.Next() {
+		var e DLQEntry
+		var lastErr string
+		if err := rows.Scan(&e.Key, &e.Payload, &e.Attempts, &e.Expires, &lastErr); err != nil {
+			return nil, err
+		}
+		e.Source = "sqlite"
+		e.JobKey = e.Key
+		e.LastError = RedactSecrets(lastErr)
+		var notice Notice
+		if json.Unmarshal([]byte(e.Payload), &notice) == nil {
+			e.RoomID = notice.RoomID
+			e.EventKey = notice.Key
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}
+
+// ReplayFailedJobs re-queues failed notification jobs back to pending and extends expiry if needed.
+func (s *Store) ReplayFailedJobs(key string, now time.Time, extendTTL time.Duration) (int64, error) {
+	return s.replayFailedJobs(key, now, extendTTL, -1)
+}
+
+func (s *Store) replayFailedJobs(key string, now time.Time, extendTTL time.Duration, limit int) (int64, error) {
+	if extendTTL <= 0 {
+		extendTTL = defaultDLQReplayTTL
+	}
+	nowMs := now.UnixMilli()
+	minExpires := now.Add(extendTTL).UnixMilli()
+	res, err := s.DB.Exec(
+		"UPDATE jobs SET status='pending',next=?,expires=CASE WHEN expires<? THEN ? ELSE expires END,last_error=NULL WHERE status='failed' AND key IN (SELECT key FROM jobs WHERE status='failed' AND (?='' OR key=?) ORDER BY next DESC LIMIT ?)",
+		nowMs, minExpires, minExpires, key, key, limit,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (s *Store) Counts() (map[string]int, error) {
 	rows, e := s.DB.Query("SELECT status,count(*) FROM jobs GROUP BY status")
 	if e != nil {

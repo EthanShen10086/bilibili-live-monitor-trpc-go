@@ -3,11 +3,16 @@ package trpchost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/EthanShen10086/bilibili-live-monitor-trpc-go/internal/resource"
@@ -86,6 +91,8 @@ func HandlerWithMetrics(root string, cache monitor.Cache, metrics http.Handler) 
 			resource.LogError("http_response_write", writeErr)
 		}
 	}
+	mux.HandleFunc("/admin/dlq", handleAdminDLQList(root))
+	mux.HandleFunc("/admin/dlq/replay", handleAdminDLQReplay(root))
 	mux.HandleFunc("/livez", probe(monitor.Status.Live))
 	mux.HandleFunc("/readyz", probe(monitor.Status.Ready))
 	mux.HandleFunc("/healthz", probe(monitor.Status.BusinessHealthy))
@@ -191,4 +198,135 @@ func Run(ctx context.Context, o monitor.Options) error {
 		return fmt.Errorf("tRPC shutdown timed out")
 	}
 	return runErr
+}
+
+func allowAdminDLQ(w http.ResponseWriter, r *http.Request) bool {
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+		http.Error(w, "admin endpoint requires loopback host", http.StatusForbidden)
+		return false
+	}
+	site := r.Header.Get("Sec-Fetch-Site")
+	if site != "" && site != "none" && site != "same-origin" {
+		http.Error(w, "cross-origin admin request rejected", http.StatusForbidden)
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Host, r.Host) {
+			http.Error(w, "cross-origin admin request rejected", http.StatusForbidden)
+			return false
+		}
+	}
+	return true
+}
+
+func adminDLQConfig(root string) (monitor.Config, error) {
+	c, err := monitor.Load(root)
+	if err != nil {
+		if _, statErr := os.Stat(filepath.Join(root, "config.yaml")); os.IsNotExist(statErr) {
+			return monitor.Config{}, nil
+		}
+		return monitor.Config{}, err
+	}
+	return c, nil
+}
+
+func parseLimitQuery(r *http.Request) int {
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 50
+}
+
+func handleAdminDLQList(root string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !allowAdminDLQ(w, r) {
+			return
+		}
+		c, err := adminDLQConfig(root)
+		if err != nil {
+			http.Error(w, "configuration unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		res, err := monitor.ListDLQ(r.Context(), root, c, parseLimitQuery(r))
+		if err != nil {
+			http.Error(w, "dlq list failed", http.StatusInternalServerError)
+			return
+		}
+		b, err := json.Marshal(res)
+		if err != nil {
+			http.Error(w, "dlq encoding failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, writeErr := w.Write(b)
+		resource.LogError("http_response_write", writeErr)
+	}
+}
+
+func handleAdminDLQReplay(root string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !allowAdminDLQ(w, r) {
+			return
+		}
+		c, err := adminDLQConfig(root)
+		if err != nil {
+			http.Error(w, "configuration unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		key := strings.TrimSpace(r.URL.Query().Get("key"))
+		limit := parseLimitQuery(r)
+		if r.Body != nil {
+			var req struct {
+				Key   string `json:"key"`
+				Limit int    `json:"limit"`
+			}
+			err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req)
+			if err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, "invalid dlq replay request", http.StatusBadRequest)
+				return
+			}
+			if err == nil && req.Limit < 0 {
+				http.Error(w, "invalid dlq replay limit", http.StatusBadRequest)
+				return
+			}
+			if strings.TrimSpace(req.Key) != "" {
+				key = strings.TrimSpace(req.Key)
+			}
+			if req.Limit > 0 {
+				limit = req.Limit
+			}
+		}
+		res, err := monitor.ReplayDLQ(r.Context(), root, c, key, limit)
+		if err != nil {
+			http.Error(w, "dlq replay failed", http.StatusInternalServerError)
+			return
+		}
+		b, err := json.Marshal(res)
+		if err != nil {
+			http.Error(w, "dlq encoding failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, writeErr := w.Write(b)
+		resource.LogError("http_response_write", writeErr)
+	}
 }

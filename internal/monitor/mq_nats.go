@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +40,30 @@ type MQConfig struct {
 	DLQSubject string `yaml:"dlq_subject"`
 	Durable    string `yaml:"durable"`
 	MaxDeliver int    `yaml:"max_deliver"`
+	Token      string `yaml:"token,omitempty"`
+	TLSCAFile  string `yaml:"tls_ca_file,omitempty"`
+}
+
+func (c MQConfig) effectiveToken() string {
+	if t := strings.TrimSpace(c.Token); t != "" {
+		return t
+	}
+	return strings.TrimSpace(os.Getenv("NATS_AUTH_TOKEN"))
+}
+
+func (c MQConfig) dialOptions(extra ...nats.Option) ([]nats.Option, error) {
+	opts := append([]nats.Option{}, extra...)
+	if tok := c.effectiveToken(); tok != "" {
+		opts = append(opts, nats.Token(tok))
+	}
+	if ca := strings.TrimSpace(c.TLSCAFile); ca != "" {
+		info, err := os.Stat(ca)
+		if err != nil || info.IsDir() {
+			return nil, fmt.Errorf("invalid mq.tls_ca_file: %s", ca)
+		}
+		opts = append(opts, nats.RootCAs(ca))
+	}
+	return opts, nil
 }
 
 func (c MQConfig) normalized() MQConfig {
@@ -72,6 +98,12 @@ func (c MQConfig) validate() error {
 	}
 	if n.MaxDeliver < 1 {
 		return fmt.Errorf("mq.max_deliver must be >= 1")
+	}
+	if ca := strings.TrimSpace(n.TLSCAFile); ca != "" {
+		info, err := os.Stat(ca)
+		if err != nil || info.IsDir() {
+			return fmt.Errorf("mq.tls_ca_file must be a readable file")
+		}
 	}
 	return nil
 }
@@ -263,7 +295,7 @@ func (b *natsLiveBridge) ensureConnection() (nats.JetStreamContext, error) {
 		}
 		return js, nil
 	}
-	opts := []nats.Option{
+	opts, err := b.cfg.dialOptions(
 		nats.Name("bilibili-live-monitor"),
 		nats.Timeout(defaultMQConnectTimeout),
 		nats.MaxReconnects(-1),
@@ -277,6 +309,9 @@ func (b *natsLiveBridge) ensureConnection() (nats.JetStreamContext, error) {
 		nats.ClosedHandler(func(_ *nats.Conn) {
 			b.setConnected(false)
 		}),
+	)
+	if err != nil {
+		return nil, err
 	}
 	conn, err := nats.Connect(b.cfg.NatsURL, opts...)
 	if err != nil {

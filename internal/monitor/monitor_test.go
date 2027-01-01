@@ -18,12 +18,8 @@ import (
 
 func testConfig(t *testing.T) Config {
 	t.Helper()
-	b, e := os.ReadFile("../../config.yaml")
-	if e != nil {
-		t.Fatal(e)
-	}
 	var c Config
-	if e = yaml.Unmarshal(b, &c); e != nil {
+	if e := yaml.Unmarshal([]byte(testBaselineConfigYAML), &c); e != nil {
 		t.Fatal(e)
 	}
 	return c
