@@ -23,6 +23,7 @@ hooks:
 build:
 	CGO_ENABLED=0 go build -trimpath -o dist/monitor ./cmd/monitor
 smoke: build
+	go test -v -race -count=1 -run '^TestSmoke_' ./...
 	python3 scripts/smoke.py
 quality-test:
 	python3 -m unittest discover -s scripts/tests -v

@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Added
+- Added TestSmoke_* main-flow smoke regression suite (live start/end Feishu cards, schedule & override expiry, dual-room transcript isolation, risk/health & SQLite restart recovery) and enforced it in make smoke, .githooks/pre-push, and GitHub CI.
+
+## [Unreleased]
+
 ### 可观测黄金指标、B 站风控/OOM 监控、日志轮转与质量门禁
 - 新增黄金业务、B 站安全风控与性能/OOM Prometheus 指标（`:19029/metrics`）：
   - `live_monitor_pending_jobs`（待发通知队列深度）

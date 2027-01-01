@@ -127,6 +127,29 @@ if ! CGO_ENABLED=0 go test -count=1 ./...; then
   status=1
 fi
 
+if ! go test -race -count=1 -run "^TestSmoke_" ./...; then
+  echo "[pre-push] TestSmoke_* 主干冒烟测试失败" >&2
+  status=1
+fi
+
+if ! go test -race -count=1 ./...; then
+  echo "[pre-push] go test -race 失败" >&2
+  status=1
+fi
+
+gitleaks_bin=""
+if [ -x .cache/tools/gitleaks ]; then
+  gitleaks_bin=.cache/tools/gitleaks
+elif command -v gitleaks >/dev/null 2>&1; then
+  gitleaks_bin=$(command -v gitleaks)
+fi
+if [ -n "$gitleaks_bin" ]; then
+  if ! "$gitleaks_bin" detect --source . --no-banner; then
+    echo "[pre-push] gitleaks 密钥扫描失败" >&2
+    status=1
+  fi
+fi
+
 lint_bin=""
 if [ -x .cache/tools/golangci-lint ]; then
   lint_bin=.cache/tools/golangci-lint

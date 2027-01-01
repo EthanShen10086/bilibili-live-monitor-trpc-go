@@ -38,6 +38,8 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/monitor-linux-amd64 ./cmd/monitor
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/monitor-darwin-arm64 ./cmd/monitor
+      - name: smoke regression suite (TestSmoke_*)
+        run: go test -v -race -count=1 -run '^TestSmoke_' ./...
       - run: python3 scripts/smoke.py
 
   docs:
