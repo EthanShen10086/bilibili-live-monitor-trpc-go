@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Changed
+- Raised the `make coverage-check` unit statement coverage floor for `./internal/...` from 52.0% to 80.0%.
+
+### Added
+- Added isolated unit tests for worker delivery and scheduling, CLI, deployment switching, official WebSocket detection, event-platform runtime, and PostgreSQL/Redis storage using local stubs and temporary directories.
+
 ### Fixed
 - Preserved the JetStream durable consumer (`live-event-deliverer`) and its `ack_floor` across restarts by removing `sub.Unsubscribe()` from `natsLiveBridge.Close()` and flushing pending ACKs with `nc.FlushTimeout(2s)` before closing the connection.
 - Added a database-backed idempotent delivery guard (`DeliveryStatusLookup.IsSent` on SQLite `Store`, `PostgresStore`, and `endAwareRepository`) in `registerMQDelivery()` so already-delivered `job_key` notifications are ACKed and skipped instead of re-posted to Feishu even if JetStream replays a stream.
