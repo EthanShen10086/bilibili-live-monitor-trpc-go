@@ -27,6 +27,11 @@ type Repository interface {
 // QueueAge is optional so custom repositories can evolve independently.
 type QueueAge interface{ OldestPending() (int64, error) }
 
+// DeliveryStatusLookup is optional so custom repositories can evolve independently.
+type DeliveryStatusLookup interface {
+	IsSent(key string) (bool, error)
+}
+
 type TaskQueue interface {
 	Publish(context.Context) error
 	Receive(context.Context) (*Job, string, error)

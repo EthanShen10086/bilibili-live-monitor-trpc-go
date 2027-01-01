@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -843,9 +844,20 @@ func (w *workerLoop) registerMQDelivery() func() {
 	}
 	roomID := w.c.Subscription.RoomID
 	w.mq.RegisterHandler(roomID, func(mCtx context.Context, env mqLiveEnvelope) error {
+		if lookup, ok := w.db.(DeliveryStatusLookup); ok && env.JobKey != "" {
+			if sent, lookupErr := lookup.IsSent(env.JobKey); lookupErr == nil && sent {
+				slog.Info("mq_delivery_skipped_already_sent", "room_id", roomID, "job_key", env.JobKey)
+				return nil
+			}
+		}
 		sendCtx, cancel := context.WithTimeout(mCtx, 40*time.Second)
 		defer cancel()
 		err := deliverNotice(sendCtx, w.deps.Notifier, noticeView(env.Notice, w.c, w.deps.roomAliases), noticeText(env.Notice, w.c, w.deps.roomAliases), env.EventKey)
+		if err == nil && !w.distributed && env.JobKey != "" {
+			if markErr := w.db.Sent(env.JobKey); markErr != nil {
+				slog.Warn("mq_mark_sent_failed", "room_id", roomID, "job_key", env.JobKey, "error", markErr.Error())
+			}
+		}
 		job := &Job{Key: env.JobKey}
 		if raw, mErr := json.Marshal(env.Notice); mErr == nil {
 			job.Payload = string(raw)

@@ -281,6 +281,21 @@ func (s *PostgresStore) Complete(key, status, code string, next int64, attempt b
 	return err
 }
 func (s *PostgresStore) Sent(key string) error { return s.Complete(key, "sent", "", 0, false) }
+
+func (s *PostgresStore) IsSent(key string) (bool, error) {
+	cc, cancel := s.timeout()
+	defer cancel()
+	var status string
+	err := s.DB.QueryRowContext(cc, "SELECT status FROM lm_jobs WHERE scope=$1 AND key=$2", s.Scope, key).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return status == "sent", nil
+}
+
 func (s *PostgresStore) Failed(j *Job, e error, now time.Time) error {
 	status := "failed"
 	if Retryable(e) {

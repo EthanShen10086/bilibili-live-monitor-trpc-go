@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -42,6 +45,40 @@ type MQConfig struct {
 	MaxDeliver int    `yaml:"max_deliver"`
 	Token      string `yaml:"token,omitempty"`
 	TLSCAFile  string `yaml:"tls_ca_file,omitempty"`
+}
+
+func isDefaultLiveNATSURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	if !strings.Contains(s, "://") {
+		s = "nats://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		port = "4222"
+	}
+	if port != "4222" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func checkTestLiveNATSGuard(raw string) error {
+	if testing.Testing() && isDefaultLiveNATSURL(raw) {
+		return fmt.Errorf("refusing to connect to default live NATS URL %q during go test; use an ephemeral embedded test server port", raw)
+	}
+	return nil
 }
 
 func (c MQConfig) effectiveToken() string {
@@ -208,18 +245,20 @@ func (b *natsLiveBridge) Close() {
 	}
 	b.wg.Wait()
 	b.mu.Lock()
-	sub := b.sub
 	nc := b.nc
 	b.sub = nil
 	b.js = nil
 	b.nc = nil
 	b.mu.Unlock()
-	if sub != nil {
-		if err := sub.Unsubscribe(); err != nil && !errors.Is(err, nats.ErrConnectionClosed) && !errors.Is(err, nats.ErrBadSubscription) {
-			slog.Warn("nats_unsubscribe_failed", "error", err.Error())
-		}
-	}
+	// Do NOT call sub.Unsubscribe() on a JetStream durable consumer: in nats.go,
+	// Unsubscribe deletes the durable consumer and its ack_floor on the server,
+	// causing the next startup to recreate the consumer with DeliverAll and replay
+	// historical messages. Closing nc after the fetch loop stops preserves the
+	// durable consumer and its ack_floor across restarts.
 	if nc != nil {
+		if err := nc.FlushTimeout(2 * time.Second); err != nil && !errors.Is(err, nats.ErrConnectionClosed) {
+			slog.Warn("nats_flush_failed", "error", err.Error())
+		}
 		nc.Close()
 	}
 	b.setConnected(false)
@@ -294,6 +333,9 @@ func (b *natsLiveBridge) ensureConnection() (nats.JetStreamContext, error) {
 			return nil, nats.ErrDisconnected
 		}
 		return js, nil
+	}
+	if err := checkTestLiveNATSGuard(b.cfg.NatsURL); err != nil {
+		return nil, err
 	}
 	opts, err := b.cfg.dialOptions(
 		nats.Name("bilibili-live-monitor"),

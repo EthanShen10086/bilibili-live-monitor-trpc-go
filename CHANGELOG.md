@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- Preserved the JetStream durable consumer (`live-event-deliverer`) and its `ack_floor` across restarts by removing `sub.Unsubscribe()` from `natsLiveBridge.Close()` and flushing pending ACKs with `nc.FlushTimeout(2s)` before closing the connection.
+- Added a database-backed idempotent delivery guard (`DeliveryStatusLookup.IsSent` on SQLite `Store`, `PostgresStore`, and `endAwareRepository`) in `registerMQDelivery()` so already-delivered `job_key` notifications are ACKed and skipped instead of re-posted to Feishu even if JetStream replays a stream.
+- Added a hard test-to-prod isolation guard (`checkTestLiveNATSGuard`) refusing connections to default loopback `:4222` NATS during `go test`.
+- Added regression smoke tests `TestSmoke_RestartDoesNotReplayDeliveredJetStreamEvents`, `TestSmoke_RealLiveStartStillDeliversAfterRestart`, and `TestGuard_RefusesDefaultLiveNATSInTests`.
+
 ### Added
 - Self-service DLQ operations: added `monitor dlq list [--limit N]` and `monitor dlq replay [--key KEY] [--limit N]` CLI subcommands, plus local HTTP `GET /admin/dlq` and `POST /admin/dlq/replay` endpoints (protected by `MONITOR_STATUS_TOKEN` when set) covering both SQLite failed jobs across all monitored rooms and NATS JetStream `bili.dlq.live` messages.
 - DLQ replay avoids duplicate delivery when both SQLite and NATS retain the same failure; admin HTTP endpoints reject cross-origin requests and malformed replay requests.

@@ -129,6 +129,13 @@ func (r endAwareRepository) Observe(o Observation, catchup bool, ttl int) (bool,
 	return r.Repository.Observe(o, catchup, ttl)
 }
 
+func (r endAwareRepository) IsSent(key string) (bool, error) {
+	if lookup, ok := r.Repository.(DeliveryStatusLookup); ok {
+		return lookup.IsSent(key)
+	}
+	return false, nil
+}
+
 type deliveryResult struct {
 	job       *Job
 	messageID string
