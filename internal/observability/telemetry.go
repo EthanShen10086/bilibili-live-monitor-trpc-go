@@ -24,7 +24,10 @@ import (
 	"github.com/EthanShen10086/bilibili-live-monitor-trpc-go/internal/monitor"
 )
 
-var _ monitor.MetricsObserver = (*Telemetry)(nil)
+var (
+	_ monitor.MetricsObserver   = (*Telemetry)(nil)
+	_ monitor.MQMetricsObserver = (*Telemetry)(nil)
+)
 
 type Telemetry struct {
 	Registry                                                           *prometheus.Registry
@@ -45,6 +48,8 @@ type Telemetry struct {
 	rpcDispatches                                                      *prometheus.CounterVec
 	pollOutcomes                                                       *prometheus.CounterVec
 	blindSpotSeconds                                                   prometheus.Gauge
+	mqConnected                                                        prometheus.Gauge
+	mqMessages                                                         *prometheus.CounterVec
 	processStartTime                                                   prometheus.Gauge
 	lastProgress, lastObservation, lastSent, leadership, oldestPending prometheus.Gauge
 	rss                                                                rssCache
@@ -139,6 +144,14 @@ func (t *Telemetry) registerDomainMetrics() {
 		Name: "live_monitor_blind_spot_seconds",
 		Help: "Continuous polling blind-spot duration in seconds (0 when last poll succeeded).",
 	})
+	t.mqConnected = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "live_monitor_mq_connected",
+		Help: "Whether the NATS JetStream bridge is currently connected (1 = connected, 0 = disconnected).",
+	})
+	t.mqMessages = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "live_monitor_mq_messages_total",
+		Help: "NATS JetStream message outcomes by direction (publish, consume, dlq) and status (ok, retry, error).",
+	}, []string{"direction", "status"})
 	t.processStartTime = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "live_monitor_process_start_time_seconds",
 		Help: "Unix timestamp in seconds when the live monitor process started.",
@@ -152,7 +165,7 @@ func (t *Telemetry) registerDomainMetrics() {
 		t.publishToPush, t.pollDuration,
 		t.biliAPIRequests, t.biliAPIDuration, t.biliRiskEvents, t.biliRiskBackoff,
 		t.feishuRequests, t.feishuDuration,
-		t.notifications, t.rpcDispatches, t.pollOutcomes, t.blindSpotSeconds,
+		t.notifications, t.rpcDispatches, t.pollOutcomes, t.blindSpotSeconds, t.mqConnected, t.mqMessages,
 		t.processStartTime, processRSS,
 	)
 }
@@ -188,6 +201,12 @@ func (t *Telemetry) initDefaultSeries() {
 		t.pollOutcomes.WithLabelValues(outcome)
 	}
 	t.blindSpotSeconds.Set(0)
+	t.mqConnected.Set(0)
+	for _, dir := range []string{"publish", "consume", "dlq"} {
+		for _, st := range []string{"ok", "retry", "error"} {
+			t.mqMessages.WithLabelValues(dir, st)
+		}
+	}
 }
 
 func (t *Telemetry) registerBuildInfo() {
@@ -284,6 +303,18 @@ func (t *Telemetry) RecordPollOutcome(outcome string) {
 
 func (t *Telemetry) SetBlindSpotSeconds(d time.Duration) {
 	t.blindSpotSeconds.Set(d.Seconds())
+}
+
+func (t *Telemetry) SetMQConnected(connected bool) {
+	if connected {
+		t.mqConnected.Set(1)
+		return
+	}
+	t.mqConnected.Set(0)
+}
+
+func (t *Telemetry) RecordMQMessage(direction, status string) {
+	t.mqMessages.WithLabelValues(direction, status).Inc()
 }
 
 func (t *Telemetry) Report(s monitor.Status) {

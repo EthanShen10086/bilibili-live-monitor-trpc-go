@@ -45,6 +45,7 @@ type Dependencies struct {
 	Transcript     LiveTranscript
 	// roomAliases carries per-room labels to the notifier in multi-room mode.
 	roomAliases *roomAliases
+	mq          *natsLiveBridge
 }
 
 type Observer interface {
