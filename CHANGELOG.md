@@ -1,3 +1,8 @@
+## 2027-01-02（Staging 验收闭环与生产发布硬门禁）
+
+- 新增 `scripts/verify-staging.sh`：加载本地 `0600` 权限 `.env.staging`，在隔离临时目录校验 `APP_ENV=staging` 编译与 `check-config`（不触碰生产 `:4222` 与生产库），向测试群发送 HMAC-SHA256 签名验收卡片并写入 `var/.staging-verified-sha`。
+- `scripts/deploy-local.sh` 增加硬门禁：上线前强制校验 `var/.staging-verified-sha` 与 `git rev-parse HEAD` 一致，支持紧急参数 `--emergency-skip-staging`；同步更新 `README.md`。
+
 # 更新日志
 
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。每次功能、修复或行为变更合入 `main` 时请在此记录；修改代码的 PR 若未更新 `CHANGELOG.md`、`README.md` 或 `docs/`，CI 的文档门禁会拦截。

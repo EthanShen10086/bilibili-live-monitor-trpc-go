@@ -167,3 +167,8 @@ CI 的 `integration` 任务启动 `postgres:16-alpine` 和单节点 Redpanda（K
 
 - `TEST_POSTGRES_DSN`：`TestIntegrationEnvPostgresCRUDAndIdempotency`，覆盖 Postgres 存储写入、重复观测幂等、发送状态与重开后的持久化。
 - `TEST_KAFKA_BROKERS`：`TestIntegrationEnvKafkaPublishConsume`，覆盖真实 Kafka 发布与消费组端到端消费。
+
+## Staging 验收与生产蓝绿发布门禁
+
+- 生产发布前必须先执行 `./scripts/verify-staging.sh`：读取本地 `0600` 权限 `.env.staging`，在隔离临时目录验证 `APP_ENV=staging`（`CGO_ENABLED=0`）编译与 `check-config` 隔离护栏（不触碰生产配置、SQLite 或 NATS `:4222`），并向测试群发送一条 HMAC-SHA256 签名交互卡片，通过后写入 `var/.staging-verified-sha`。
+- `./scripts/deploy-local.sh` 内置硬门禁：要求 `var/.staging-verified-sha` 与当前 `git rev-parse HEAD` 一致才允许蓝绿上线；仅在紧急止血时可显式传入 `--emergency-skip-staging` 跳过。
