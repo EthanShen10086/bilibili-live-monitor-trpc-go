@@ -1,7 +1,44 @@
 #!/usr/bin/env bash
+# Blue-Green local deployment with hard staging verification gate for bilibili-live-monitor-trpc-go.
+# Requires var/.staging-verified-sha to match current git HEAD (produced by ./scripts/verify-staging.sh).
+# Pass --emergency-skip-staging ONLY in true emergencies to bypass the staging gate.
 set -euo pipefail
 
+SKIP_STAGING_GATE=0
+for arg in "$@"; do
+  case "$arg" in
+    --emergency-skip-staging)
+      SKIP_STAGING_GATE=1
+      ;;
+    *)
+      echo "[deploy] ERROR: unknown argument: $arg" >&2
+      echo "Usage: $0 [--emergency-skip-staging]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+CURRENT_SHA="$(git -C "$ROOT" rev-parse HEAD)"
+STAMP_FILE="$ROOT/var/.staging-verified-sha"
+
+if [ "$SKIP_STAGING_GATE" -eq 1 ]; then
+  echo "[deploy] WARNING: --emergency-skip-staging set; bypassing staging verification gate for commit $CURRENT_SHA" >&2
+else
+  VERIFIED_SHA=""
+  if [ -f "$STAMP_FILE" ]; then
+    VERIFIED_SHA="$(tr -d '[:space:]' < "$STAMP_FILE")"
+  fi
+  if [ -z "$VERIFIED_SHA" ] || [ "$VERIFIED_SHA" != "$CURRENT_SHA" ]; then
+    echo "[deploy] ERROR: Staging verification gate blocked production deploy." >&2
+    echo "[deploy]   Current HEAD:  $CURRENT_SHA" >&2
+    echo "[deploy]   Verified SHA:  ${VERIFIED_SHA:-<none>}" >&2
+    echo "[deploy]   Run ./scripts/verify-staging.sh first (or pass --emergency-skip-staging in a true emergency)." >&2
+    exit 1
+  fi
+  echo "[deploy] Staging gate OK: HEAD $CURRENT_SHA verified via var/.staging-verified-sha"
+fi
+
 DIST_DIR="$ROOT/dist"
 BIN_PATH="$DIST_DIR/monitor"
 NEW_BIN="$DIST_DIR/monitor.new"
