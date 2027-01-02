@@ -310,6 +310,12 @@ func (b *natsLiveBridge) run(ctx context.Context) {
 		}
 		b.setConnected(true)
 		b.consumeUntilError(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if Pause(ctx, defaultMQReconnectDelay) != nil {
+			return
+		}
 	}
 }
 
