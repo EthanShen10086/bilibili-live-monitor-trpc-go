@@ -28,10 +28,21 @@ import (
 	"github.com/EthanShen10086/bilibili-live-monitor-trpc-go/internal/resource"
 )
 
+type kafkaBus interface {
+	Publish(context.Context, domain.Event) error
+	Consume(context.Context, func(context.Context, domain.Event) error, func(context.Context, string) error) error
+	Close() error
+}
+
+var (
+	openPlatformStore = store.Open
+	openKafkaBus      = func(ctx context.Context, c bus.Config) (kafkaBus, error) { return bus.Open(ctx, c) }
+)
+
 func Run(ctx context.Context, c Config, role, configPath string) error {
 	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	db, e := store.Open(initCtx, c.DSN, c.Vault)
+	db, e := openPlatformStore(initCtx, c.DSN, c.Vault)
 	if e != nil {
 		return e
 	}
@@ -140,7 +151,7 @@ func runKafkaRole(ctx, initCtx context.Context, c Config, role string, control s
 	if role == "analytics" {
 		kafkaConfig.Group = "live-analytics-v1"
 	}
-	client, e := bus.Open(initCtx, kafkaConfig)
+	client, e := openKafkaBus(initCtx, kafkaConfig)
 	if e != nil {
 		return e
 	}

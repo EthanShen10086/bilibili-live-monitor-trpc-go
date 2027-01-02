@@ -50,5 +50,5 @@ test-all:
 
 coverage-check:
 	@/bin/bash -o pipefail -c 'go test -coverprofile=/tmp/live-monitor-unit.cov ./internal/... | tee /tmp/live-monitor-unit.out'
-	@python3 -c 'import re, subprocess, sys; out = open("/tmp/live-monitor-unit.out").read(); zeros = [l for l in out.splitlines() if "coverage: 0.0%" in l]; total = float(re.search(r"total:\s+\(statements\)\s+([0-9.]+)%", subprocess.check_output(["go", "tool", "cover", "-func=/tmp/live-monitor-unit.cov"], text=True)).group(1)); print(f"unit internal coverage: {total:.1f}% (floor: 80.0%)"); sys.exit(1) if zeros or total < 80.0 else None'
+	@python3 -c 'import re, subprocess, sys; out = open("/tmp/live-monitor-unit.out").read(); zeros = [l for l in out.splitlines() if "coverage: 0.0%" in l]; total = float(re.search(r"total:\s+\(statements\)\s+([0-9.]+)%", subprocess.check_output(["go", "tool", "cover", "-func=/tmp/live-monitor-unit.cov"], text=True)).group(1)); print(f"unit internal coverage: {total:.1f}% (floor: 88.0%)"); sys.exit(1) if zeros or total < 88.0 else None'
 	@rm -f /tmp/live-monitor-unit.cov /tmp/live-monitor-unit.out

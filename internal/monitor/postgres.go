@@ -31,8 +31,10 @@ type PostgresStore struct {
 	claims       map[string]string
 }
 
+var openPostgresSQL = sql.Open
+
 func OpenPostgres(ctx context.Context, c Config) (*PostgresStore, error) {
-	db, err := sql.Open("pgx", os.Getenv(c.Platform.Postgres.DSNEnv))
+	db, err := openPostgresSQL("pgx", os.Getenv(c.Platform.Postgres.DSNEnv))
 	if err != nil {
 		return nil, fmt.Errorf("PostgreSQL configuration invalid")
 	}

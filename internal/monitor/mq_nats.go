@@ -6,15 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 
+	"github.com/EthanShen10086/bilibili-common-go/natsutil"
 	"github.com/nats-io/nats.go"
 )
 
@@ -47,38 +45,11 @@ type MQConfig struct {
 	TLSCAFile  string `yaml:"tls_ca_file,omitempty"`
 }
 
-func isDefaultLiveNATSURL(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return true
-	}
-	if !strings.Contains(s, "://") {
-		s = "nats://" + s
-	}
-	u, err := url.Parse(s)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	port := u.Port()
-	if port == "" {
-		port = "4222"
-	}
-	if port != "4222" {
-		return false
-	}
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 func checkTestLiveNATSGuard(raw string) error {
-	if testing.Testing() && isDefaultLiveNATSURL(raw) {
-		return fmt.Errorf("refusing to connect to default live NATS URL %q during go test; use an ephemeral embedded test server port", raw)
+	if strings.TrimSpace(raw) == "" {
+		return natsutil.CheckTestLiveNATSGuard(defaultMQNatsURL)
 	}
-	return nil
+	return natsutil.CheckTestLiveNATSGuard(raw)
 }
 
 func (c MQConfig) effectiveToken() string {
@@ -89,18 +60,11 @@ func (c MQConfig) effectiveToken() string {
 }
 
 func (c MQConfig) dialOptions(extra ...nats.Option) ([]nats.Option, error) {
-	opts := append([]nats.Option{}, extra...)
-	if tok := c.effectiveToken(); tok != "" {
-		opts = append(opts, nats.Token(tok))
-	}
-	if ca := strings.TrimSpace(c.TLSCAFile); ca != "" {
-		info, err := os.Stat(ca)
-		if err != nil || info.IsDir() {
-			return nil, fmt.Errorf("invalid mq.tls_ca_file: %s", ca)
-		}
-		opts = append(opts, nats.RootCAs(ca))
-	}
-	return opts, nil
+	return natsutil.DialOptions(natsutil.Config{
+		URL:       c.NatsURL,
+		Token:     c.effectiveToken(),
+		TLSCACert: c.TLSCAFile,
+	}, extra...)
 }
 
 func (c MQConfig) normalized() MQConfig {
@@ -255,11 +219,8 @@ func (b *natsLiveBridge) Close() {
 	// causing the next startup to recreate the consumer with DeliverAll and replay
 	// historical messages. Closing nc after the fetch loop stops preserves the
 	// durable consumer and its ack_floor across restarts.
-	if nc != nil {
-		if err := nc.FlushTimeout(2 * time.Second); err != nil && !errors.Is(err, nats.ErrConnectionClosed) {
-			slog.Warn("nats_flush_failed", "error", err.Error())
-		}
-		nc.Close()
+	if err := natsutil.SafeClose(nc, 2*time.Second); err != nil {
+		slog.Warn("nats_flush_failed", "error", err.Error())
 	}
 	b.setConnected(false)
 }

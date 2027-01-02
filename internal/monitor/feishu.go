@@ -2,9 +2,7 @@ package monitor
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,12 +10,13 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/EthanShen10086/bilibili-common-go/feishu"
 )
 
 func fmtRoom(id int64) string { return strconv.FormatInt(id, 10) }
 func FeishuSign(stamp, secret string) string {
-	h := hmac.New(sha256.New, []byte(stamp+"\n"+secret))
-	return base64.StdEncoding.EncodeToString(h.Sum(nil))
+	return feishu.Sign(stamp, secret)
 }
 
 func FormatNotice(n Notice, room int64) string {
