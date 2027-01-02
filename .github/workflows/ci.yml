@@ -103,6 +103,10 @@ jobs:
           done
           docker logs redpanda
           exit 1
+      - name: Create Kafka event topic
+        run: |
+          docker exec redpanda rpk topic create live.events.v1 --brokers 127.0.0.1:9092 --partitions 12 --replicas 1
+          docker exec redpanda rpk topic list --brokers 127.0.0.1:9092
       - name: Real PostgreSQL store CRUD and idempotency
         env:
           TEST_POSTGRES_DSN: postgres://monitor:test-only-password@127.0.0.1:5432/monitor?sslmode=disable
