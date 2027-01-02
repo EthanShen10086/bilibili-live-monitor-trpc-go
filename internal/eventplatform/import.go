@@ -101,7 +101,7 @@ func Import(ctx context.Context, c Config, root, file, owner string, stopped boo
 	if e != nil {
 		return report, e
 	}
-	db, e := store.Open(ctx, c.DSN, c.Vault)
+	db, e := openPlatformStore(ctx, c.DSN, c.Vault)
 	if e != nil {
 		return report, e
 	}

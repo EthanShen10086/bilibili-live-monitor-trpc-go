@@ -1,0 +1,65 @@
+# Staging / Dev 环境独立配置模板（配合 APP_ENV=staging 使用）
+# 用法：
+#   1. 在飞书新建一个「B站监控测试群」并添加自定义机器人，将 Webhook 写入 .env 的 STAGING_FEISHU_WEBHOOK
+#   2. 启动独立的测试 NATS 实例（例如 nats-server -js -p 14222 -sd /tmp/nats-staging）
+#   3. 复制本文件为 config.staging.yaml，并用以下命令校验与运行：
+#        APP_ENV=staging CONFIG_FILE=config.staging.yaml ./dist/monitor check-config
+#        APP_ENV=staging CONFIG_FILE=config.staging.yaml ./dist/monitor run
+
+subscription:
+  room_id: 1616
+detector:
+  mode: polling
+  polling:
+    interval_minutes: 1
+    notified_live_interval_minutes: 5
+    timeout_seconds: 5
+  official:
+    app_id_env: BILI_APP_ID
+    access_key_id_env: BILI_ACCESS_KEY_ID
+    access_key_secret_env: BILI_ACCESS_KEY_SECRET
+    anchor_code_env: BILI_ANCHOR_CODE
+schedule:
+  timezone: Asia/Shanghai
+  weekdays: [1, 2, 3, 4, 5, 6, 7]
+  start: '00:00'
+  end: '24:00'
+notification:
+  mode: feishu_group
+  pending_ttl_minutes: 30
+  group:
+    # 非 prod 环境强制要求指向独立测试群 Webhook，代码层硬拒绝生产 FEISHU_WEBHOOK
+    webhook_env: STAGING_FEISHU_WEBHOOK
+    secret_env: STAGING_FEISHU_WEBHOOK_SECRET
+  private:
+    app_id_env: FEISHU_APP_ID
+    app_secret_env: FEISHU_APP_SECRET
+    receive_id_type: open_id
+    receive_id_env: FEISHU_RECEIVE_ID
+deployment:
+  active: local
+  local:
+    confirm_each_boot: false
+  cloud:
+    ssh_host: live-monitor-staging
+    install_dir: /opt/live-monitor-staging
+maintenance:
+  history_retention_days: 7
+platform:
+  storage: sqlite
+  cache: memory
+  queue: database
+  role: both
+transcript:
+  enabled: false
+  target: "ip://127.0.0.1:19149"
+  timeout_seconds: 15
+mq:
+  enabled: true
+  # 非 prod 环境硬拒绝默认生产端口 :4222，必须使用独立测试端口与测试流前缀
+  nats_url: nats://127.0.0.1:14222
+  stream: BILI_STAGING_LIVE
+  subject: bili.staging.live.events
+  dlq_subject: bili.staging.dlq.live
+  durable: live-event-deliverer-staging
+  max_deliver: 5

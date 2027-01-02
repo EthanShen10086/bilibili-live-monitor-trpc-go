@@ -152,3 +152,18 @@ make verify          # 原有完整质量检查（golangci-lint、测试、密�
 - `/status` 的 `cross_window_tail: true` 表示当前正在时间窗外续盯仍在直播的房间。
 
 - **轮询风控细节加固（2026-12-27）**：HTTP 探测默认使用桌面 Chrome `User-Agent`，并在轮询间隔上叠加 `0 ~ min(3s, 5%)` 有界正向抖动（`PollDelay`），避免多房间同毫秒齐发请求。
+
+## 环境隔离（APP_ENV）与本地蓝绿发布
+
+- `APP_ENV` 支持 `dev`、`staging`、`prod`、`test`，未设置时默认为 `prod`，与现有 LaunchAgent 保持兼容。
+- 当 `APP_ENV` 不是 `prod` 时，启动阶段会硬拒绝连接生产 NATS `127.0.0.1:4222` / `localhost:4222`、生产流 `BILI_LIVE`、生产飞书 Webhook 环境变量 `FEISHU_WEBHOOK`，以及生产 SQLite 文件名，避免开发或测试进程误写现网。
+- `CONFIG_FILE` 可指定配置文件路径（相对路径相对于 `--root`）。staging 模板见 `config.staging.example.yaml`，使用独立端口 `14222`、流前缀 `BILI_STAGING_*` 和测试群 Webhook 环境变量 `STAGING_FEISHU_WEBHOOK`，不含任何真实密钥。
+- 公共能力复用 `github.com/EthanShen10086/bilibili-common-go@v0.1.0`（`redact`、`feishu`、`natsutil`、`procutil`）。
+- 本地发布使用 `./scripts/deploy-local.sh`：`CGO_ENABLED=0` 编译到 `dist/monitor.new`，执行不发消息的 `check-config`，备份当前二进制为 `dist/monitor.prev`，原子替换 `dist/monitor`，`launchctl kickstart -k` 重启 `com.bilibili.live-monitor`，轮询 `http://127.0.0.1:19029/healthz`，探活失败自动回滚 `.prev`。
+
+## 真实 PostgreSQL 与 Kafka 集成测试
+
+CI 的 `integration` 任务启动 `postgres:16-alpine` 和单节点 Redpanda（Kafka API）。以下测试在未设置环境变量时会自动跳过，本地 `go test ./...` 不依赖外部服务：
+
+- `TEST_POSTGRES_DSN`：`TestIntegrationEnvPostgresCRUDAndIdempotency`，覆盖 Postgres 存储写入、重复观测幂等、发送状态与重开后的持久化。
+- `TEST_KAFKA_BROKERS`：`TestIntegrationEnvKafkaPublishConsume`，覆盖真实 Kafka 发布与消费组端到端消费。

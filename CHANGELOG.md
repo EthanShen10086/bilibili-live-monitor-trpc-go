@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### Added
+- Wired `github.com/EthanShen10086/bilibili-common-go@v0.1.0` for shared `redact`, `feishu`, `natsutil`, and `procutil` helpers.
+- Added `APP_ENV` (`dev|staging|prod|test`, default `prod`) startup isolation, optional `CONFIG_FILE`, and `config.staging.example.yaml` so non-production processes cannot point at the production NATS port, `BILI_LIVE` stream, production Feishu webhook, or production SQLite file.
+- Added `scripts/deploy-local.sh` for local blue-green deploys: build `dist/monitor.new`, `check-config`, back up `dist/monitor.prev`, atomic swap, LaunchAgent restart, `/healthz` probe, and automatic rollback.
+- Added env-gated real integration tests `TestIntegrationEnvPostgresCRUDAndIdempotency` (`TEST_POSTGRES_DSN`) and `TestIntegrationEnvKafkaPublishConsume` (`TEST_KAFKA_BROKERS`), plus a CI `integration` job with `postgres:16-alpine` and single-node Redpanda. Both tests skip when the env vars are unset.
+
+### Changed
+- Raised the `make coverage-check` unit statement coverage floor for `./internal/...` from 80.0% to 88.0%.
+
+
 ### Changed
 - Updated Go module dependencies (`nats-server/v2` v2.15.4, `pgx/v5` v5.14.1, `franz-go` v1.22.5, `go-jose/v4` v4.1.9) and aligned toolchain/Dockerfiles to Go 1.27.5; added reconnect backoff in `natsLiveBridge.run` after `consumeUntilError` exits so graceful server shutdowns do not stall `ensureStream` on a closing socket.
 - Raised the `make coverage-check` unit statement coverage floor for `./internal/...` from 52.0% to 80.0%.

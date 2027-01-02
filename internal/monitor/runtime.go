@@ -183,6 +183,8 @@ func AwaitApproval(ctx context.Context, root string, c Config) error {
 	return awaitApproval(ctx, root, c, boot)
 }
 
+var runApprovalCommand = Command
+
 func awaitApproval(ctx context.Context, root string, c Config, boot string) error {
 	release, e := Lock(root, "boot-confirmation")
 	if e != nil {
@@ -218,7 +220,7 @@ func awaitApproval(ctx context.Context, root string, c Config, boot string) erro
 		}
 		results := make(chan result, 1)
 		go func() {
-			out, err := Command(dialog, "/usr/bin/osascript", "-e", `return button returned of (display dialog "是否启用本次电脑启动期间的 B 站开播订阅？确认后登录自启动、崩溃自恢复；下次电脑重启重新确认。" with title "B 站开播订阅" buttons {"暂不启用", "启用"} default button "暂不启用")`)
+			out, err := runApprovalCommand(dialog, "/usr/bin/osascript", "-e", `return button returned of (display dialog "是否启用本次电脑启动期间的 B 站开播订阅？确认后登录自启动、崩溃自恢复；下次电脑重启重新确认。" with title "B 站开播订阅" buttons {"暂不启用", "启用"} default button "暂不启用")`)
 			results <- result{out, err}
 		}()
 		tick := time.NewTicker(WorkerHeartbeat)

@@ -3,6 +3,7 @@ module github.com/EthanShen10086/bilibili-live-monitor-trpc-go
 go 1.27.5
 
 require (
+	github.com/EthanShen10086/bilibili-common-go v0.1.0
 	github.com/andybalholm/brotli v1.3.0
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/go-jose/go-jose/v4 v4.1.9

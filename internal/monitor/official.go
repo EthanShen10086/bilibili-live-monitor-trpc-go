@@ -45,6 +45,8 @@ func OfficialHeaders(body []byte, id, key string, stamp int64, nonce string) map
 	return h
 }
 
+var officialDialer = websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+
 type Official struct {
 	c        Config
 	h        *HTTP
@@ -238,8 +240,7 @@ func (o *Official) Start(ctx context.Context) error {
 	if e != nil || u.Scheme != "wss" || u.Hostname() == "" {
 		return &RemoteError{"Official", "invalid_wss", false}
 	}
-	dial := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-	ws, resp, e := dial.DialContext(ctx, u.String(), http.Header{})
+	ws, resp, e := officialDialer.DialContext(ctx, u.String(), http.Header{})
 	if resp != nil && resp.Body != nil {
 		resource.LogError("websocket_response_close", resp.Body.Close())
 	}

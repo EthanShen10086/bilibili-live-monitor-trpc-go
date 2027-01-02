@@ -65,3 +65,62 @@ jobs:
             exit 1
           fi
           echo "文档检查通过"
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: monitor
+          POSTGRES_PASSWORD: test-only-password
+          POSTGRES_DB: monitor
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U monitor -d monitor"
+          --health-interval 10s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Start single-node Redpanda (Kafka API)
+        run: |
+          docker run -d --name redpanda -p 9092:9092 redpandadata/redpanda:v24.3.6 \
+            redpanda start --overprovisioned --smp 1 --memory 512M --reserve-memory 0M \
+            --node-id 0 --check=false \
+            --kafka-addr PLAINTEXT://0.0.0.0:9092 \
+            --advertise-kafka-addr PLAINTEXT://127.0.0.1:9092
+          for i in $(seq 1 30); do
+            if docker exec redpanda rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
+              echo "redpanda healthy"; exit 0
+            fi
+            sleep 2
+          done
+          docker logs redpanda
+          exit 1
+      - name: Create Kafka event topic
+        run: |
+          docker exec redpanda rpk topic create live.events.v1 --brokers 127.0.0.1:9092 --partitions 12 --replicas 1
+          docker exec redpanda rpk topic list --brokers 127.0.0.1:9092
+      - name: Real PostgreSQL store CRUD and idempotency
+        env:
+          TEST_POSTGRES_DSN: postgres://monitor:test-only-password@127.0.0.1:5432/monitor?sslmode=disable
+        run: go test -race -count=1 -v -run '^TestIntegrationEnvPostgresCRUDAndIdempotency$' ./internal/monitor
+      - name: Real Kafka publish and consume
+        env:
+          TEST_KAFKA_BROKERS: 127.0.0.1:9092
+        run: go test -race -count=1 -v -run '^TestIntegrationEnvKafkaPublishConsume$' ./internal/eventplatform/bus
+      - name: Existing tagged PostgreSQL integration contracts
+        env:
+          MONITOR_TEST_POSTGRES: postgres://monitor:test-only-password@127.0.0.1:5432/monitor?sslmode=disable
+        run: go test -race -count=1 -tags=integration -timeout=3m ./internal/monitor -run 'TestPostgres'
+      - name: Existing tagged event-platform PostgreSQL and Kafka contracts
+        env:
+          EVENT_TEST_POSTGRES: postgres://monitor:test-only-password@127.0.0.1:5432/monitor?sslmode=disable
+          EVENT_TEST_KAFKA: 127.0.0.1:9092
+        run: go test -race -count=1 -tags=eventintegration -timeout=5m ./internal/eventplatform/store ./internal/eventplatform/bus

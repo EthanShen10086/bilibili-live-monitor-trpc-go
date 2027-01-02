@@ -100,7 +100,15 @@ type TranscriptConfig struct {
 
 func Load(root string) (Config, error) {
 	var c Config
-	b, e := os.ReadFile(filepath.Join(root, "config.yaml"))
+	cfgPath := filepath.Join(root, "config.yaml")
+	if override := strings.TrimSpace(os.Getenv("CONFIG_FILE")); override != "" {
+		if filepath.IsAbs(override) {
+			cfgPath = override
+		} else {
+			cfgPath = filepath.Join(root, override)
+		}
+	}
+	b, e := os.ReadFile(cfgPath)
 	if e != nil {
 		return c, e
 	}
@@ -118,6 +126,9 @@ func Load(root string) (Config, error) {
 	}
 	c.applyTranscriptDefaults()
 	c.MQ = c.MQ.normalized()
+	if e = ValidateConfigEnvIsolation(c, os.Getenv("APP_ENV")); e != nil {
+		return c, e
+	}
 	return c, c.Validate()
 }
 
