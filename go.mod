@@ -1,6 +1,6 @@
 module github.com/EthanShen10086/bilibili-live-monitor-trpc-go
 
-go 1.27.0
+go 1.27.5
 
 require (
 	github.com/andybalholm/brotli v1.3.0

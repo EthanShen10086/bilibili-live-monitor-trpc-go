@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Changed
+- Updated Go module dependencies (`nats-server/v2` v2.15.4, `pgx/v5` v5.14.1, `franz-go` v1.22.5, `go-jose/v4` v4.1.9) and aligned toolchain/Dockerfiles to Go 1.27.5; added reconnect backoff in `natsLiveBridge.run` after `consumeUntilError` exits so graceful server shutdowns do not stall `ensureStream` on a closing socket.
 - Raised the `make coverage-check` unit statement coverage floor for `./internal/...` from 52.0% to 80.0%.
 
 ### Added
