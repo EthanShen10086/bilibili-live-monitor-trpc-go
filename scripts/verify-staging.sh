@@ -63,13 +63,15 @@ APP_ENV=staging "$STAGING_TMP/monitor" --root "$STAGING_TMP" check-config
 COMMIT_SHA="$(git -C "$ROOT" rev-parse HEAD)"
 SHORT_SHA="$(git -C "$ROOT" rev-parse --short HEAD)"
 BRANCH_NAME="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)"
+PAYLOAD_FILE="$STAGING_TMP/payload.json"
+RESP_FILE="$STAGING_TMP/resp.json"
 
 echo "[verify-staging] Sending HMAC-SHA256 signed staging card to Feishu test group..."
-STAGING_CARD_WEBHOOK="$WEBHOOK_URL" \
 STAGING_CARD_SECRET="$WEBHOOK_SECRET" \
 STAGING_CARD_SERVICE="$SERVICE_NAME" \
 STAGING_CARD_BRANCH="$BRANCH_NAME" \
 STAGING_CARD_SHA="$SHORT_SHA" \
+STAGING_PAYLOAD_FILE="$PAYLOAD_FILE" \
 python3 - <<'PY'
 import base64
 import datetime
@@ -77,15 +79,13 @@ import hashlib
 import hmac
 import json
 import os
-import sys
 import time
-import urllib.request
 
-webhook = os.environ["STAGING_CARD_WEBHOOK"]
 secret = os.environ.get("STAGING_CARD_SECRET", "")
 service = os.environ["STAGING_CARD_SERVICE"]
 branch = os.environ["STAGING_CARD_BRANCH"]
 short_sha = os.environ["STAGING_CARD_SHA"]
+out_path = os.environ["STAGING_PAYLOAD_FILE"]
 
 tz_sh = datetime.timezone(datetime.timedelta(hours=8))
 ts_str = datetime.datetime.now(tz_sh).strftime("%Y-%m-%d %H:%M:%S UTC+8")
@@ -128,27 +128,35 @@ if secret:
     payload["timestamp"] = ts
     payload["sign"] = sign
 
-req = urllib.request.Request(
-    webhook,
-    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-    headers={"Content-Type": "application/json; charset=utf-8"},
-    method="POST",
-)
-with urllib.request.urlopen(req, timeout=15) as resp:
-    status = resp.status
-    body = resp.read().decode("utf-8", errors="replace")
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False)
+os.chmod(out_path, 0o600)
+PY
 
-if status != 200:
-    print(f"[verify-staging] ERROR: unexpected HTTP status {status}", file=sys.stderr)
-    sys.exit(1)
+HTTP_STATUS="$(curl -sS --max-time 15 -o "$RESP_FILE" -w '%{http_code}' \
+  -H 'Content-Type: application/json; charset=utf-8' \
+  --data-binary "@$PAYLOAD_FILE" \
+  "$WEBHOOK_URL")"
 
-data = json.loads(body)
+if [ "$HTTP_STATUS" != "200" ]; then
+  echo "[verify-staging] ERROR: unexpected HTTP status $HTTP_STATUS" >&2
+  exit 1
+fi
+
+STAGING_RESP_FILE="$RESP_FILE" STAGING_HTTP_STATUS="$HTTP_STATUS" python3 - <<'PY'
+import json
+import os
+import sys
+
+with open(os.environ["STAGING_RESP_FILE"], "r", encoding="utf-8") as f:
+    data = json.load(f)
+
 code = data.get("code", data.get("StatusCode"))
 if code != 0:
     print(f"[verify-staging] ERROR: Feishu API returned non-zero code={code}", file=sys.stderr)
     sys.exit(1)
 
-print(f"[verify-staging] OK: Feishu staging card delivered (HTTP {status}, code={code})")
+print(f"[verify-staging] OK: Feishu staging card delivered (HTTP {os.environ['STAGING_HTTP_STATUS']}, code={code})")
 PY
 
 mkdir -p "$STAMP_DIR"

@@ -1,5 +1,6 @@
 ## 2027-01-02（Staging 验收闭环与生产发布硬门禁）
 
+- `scripts/verify-staging.sh` 改用系统 `curl` 发起飞书 HTTPS POST（`python3` 仅负责 HMAC-SHA256 签名与响应 JSON 校验），兼容 macOS Python 3.15 / OpenSSL 严格证书校验。
 - 新增 `scripts/verify-staging.sh`：加载本地 `0600` 权限 `.env.staging`，在隔离临时目录校验 `APP_ENV=staging` 编译与 `check-config`（不触碰生产 `:4222` 与生产库），向测试群发送 HMAC-SHA256 签名验收卡片并写入 `var/.staging-verified-sha`。
 - `scripts/deploy-local.sh` 增加硬门禁：上线前强制校验 `var/.staging-verified-sha` 与 `git rev-parse HEAD` 一致，支持紧急参数 `--emergency-skip-staging`；同步更新 `README.md`。
 
